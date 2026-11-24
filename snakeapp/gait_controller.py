@@ -79,7 +79,12 @@ GAITS = {
         # With the DC-motor servo model the middle servo is too slow under load to finish a 35 deg
         # stroke at the foot of the 14 deg ramp (it reached only -22.4 of -35 deg), and the snake
         # stuck there in this gait. A 45 deg wave (at 0.45 Hz, WAVE_HZ) gets it over.
-        'valley':   dict(am_p=D(-45), am_y=0, phi_p=D(120), phi_y=0, phi_py=0),
+        # Phase lag 90 deg, not 120: on the measured course (rounded tops, 2026-11-22) the snake
+        # stayed stuck in the valley with 120 deg (0 of 3 at 22 deg, 1 of 2 at 20 deg) and got
+        # out with 90 (3 of 3 at 22 deg in 69-100 s, 2 of 2 at 20 deg in under 50 s), as the real
+        # robot did when its operator lowered the lag to about 90 (report, valley run 1). Fewer
+        # degrees between the joints bend more of the body the same way at once.
+        'valley':   dict(am_p=D(-45), am_y=0, phi_p=D(90), phi_y=0, phi_py=0),
         'maze':     dict(am_p=D(-20), am_y=0, phi_p=D(120), phi_y=0, phi_py=0),   # more rolls it over in the corridor
     },
     # 4 yaw joints: side-to-side (serpentine) wave head -> tail, the pitch joint holds straight
