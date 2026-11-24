@@ -70,21 +70,108 @@ def steer_gain(name):
     return STEER_GAINS.get(base_config(name), STEER_GAIN)
 
 # Hill track: (distance along the track, height of the panel top) at every stand, in metres.
-# Straight panels are laid between consecutive points. Two layouts:
-#   'plateau'     the real course: an 11 deg hill 0.12 m high, then a 14 deg ramp up to a 0.8 m flat
+# Straight panels are laid between consecutive points. Layouts:
+#   'measured'    the real course as measured (user, 2026-11-22), the default: ramps 0.195 m high, at
+#                 RAMP_ANGLE. The measurements give different angles, so the slope is taken as 20-30
+#                 deg (user): RAMP_ANGLE is the middle, 25 deg, and headless_course.py --ramp-angle
+#                 runs the same course at any angle. The hilltops are rounded, not sharp: the first
+#                 hill has a flat top 0.52 m long (measured), the second a rounded top. Both hills are
+#                 0.195 m high (the second as high as the first, user). How round the tops are
+#                 cannot be measured: CREST_RADIUS, 5-10 cm by the user's estimate
+#   'baseline'    the course in the project report (2026-11-21): every slope 30 deg. The report gives no
+#                 heights, so they are the earlier ones: a hill 0.12 m high with a sharp top, then one
+#                 0.15 m high with a 0.8 m flat top (built in TRACKS below with hill_track(30)).
+#                 In the simulation the snakes cannot climb these hills (README: "Can the snake cross
+#                 the report's course?"); at 30 deg only hills about 5 cm high were crossed
+#   'plateau'     the earlier course: an 11 deg hill 0.12 m high, then a 14 deg ramp up to a 0.8 m flat
 #                 top 0.15 m high and down again
-#   'flat-start'  a variant: a flat 0.8 m panel first, then the same two hills with a sharp second top
+#   'flat-start'  a variant: a flat 0.8 m panel first, then 11 and 14 deg hills with a sharp second top
 TRACKS = {
     'plateau':    [(0.0, 0.0), (0.6, 0.12), (1.2, 0.0), (1.8, 0.15), (2.6, 0.15), (3.2, 0.0)],
     'flat-start': [(0.0, 0.0), (0.8, 0.0), (1.4, 0.12), (2.0, 0.0), (2.6, 0.15), (3.2, 0.0)],
 }
-TRACK_LAYOUT = 'plateau'   # used when a scene does not name its own
+TRACK_LAYOUT = 'measured'  # used when a scene does not name its own
+
+
+def hill_track(angle_deg, heights=(0.12, 0.15), plateau=0.8, flat_start=0.0, first_top=0.0,
+               crest_radius=0.0):
+    """Track points for two hills whose slopes are all `angle_deg`: the first `heights[0]` m high with a
+    sharp top, the second `heights[1]` m high with a flat top `plateau` m long (0: a sharp top; a
+    height of 0 leaves that hill out),
+    after a flat panel `flat_start` m long (0: none). `first_top`: a flat top on the first hill too (m).
+    `crest_radius` > 0 rounds every hilltop edge (where the slope turns down) into an arc of that
+    radius, m; the feet of the ramps and the valley stay sharp. headless_course.py --hill-angle uses it."""
+    run = 1.0 / math.tan(math.radians(angle_deg))   # m along per m up
+    h1, h2 = heights
+    points, x = [(0.0, 0.0)], 0.0
+    if flat_start > 0:
+        x += flat_start
+        points.append((x, 0.0))
+    for height, top in ((h1, first_top), (h2, plateau)):
+        if height <= 0:   # no such hill
+            continue
+        x += height * run
+        points.append((x, height))
+        if top > 0:
+            x += top
+            points.append((x, height))
+        x += height * run
+        points.append((x, 0.0))
+    if crest_radius > 0:
+        points = round_crests(points, crest_radius)
+    return [(round(a, 4), round(b, 4)) for a, b in points]
+
+
+def round_crests(points, radius, step_deg=4.0):
+    """Replace every convex corner of a track (the slope turns down) by a circular arc of `radius` m,
+    as short straight panels at most `step_deg` apart in direction."""
+    out = [points[0]]
+    for (ax, az), (bx, bz), (cx, cz) in zip(points[:-2], points[1:-1], points[2:]):
+        a1 = math.atan2(bz - az, bx - ax)
+        a2 = math.atan2(cz - bz, cx - bx)
+        turn = a2 - a1
+        if turn >= -1e-6:   # straight on or concave (a foot or the valley): keep the corner
+            out.append((bx, bz))
+            continue
+        tangent = radius * math.tan(-turn / 2)
+        tangent = min(tangent, 0.45 * math.hypot(bx - ax, bz - az), 0.45 * math.hypot(cx - bx, cz - bz))
+        r = tangent / math.tan(-turn / 2)   # smaller if the panels are too short for `radius`
+        t1 = (bx - tangent * math.cos(a1), bz - tangent * math.sin(a1))
+        centre = (t1[0] + r * math.sin(a1), t1[1] - r * math.cos(a1))
+        n = max(2, int(math.ceil(math.degrees(-turn) / step_deg)))
+        for k in range(n + 1):
+            heading = a1 + turn * k / n
+            out.append((centre[0] - r * math.sin(heading), centre[1] + r * math.cos(heading)))
+    out.append(points[-1])
+    return out
+
+
+# Radius of the rounded hilltops on the 'measured' course, m. It cannot be measured; the user's estimate
+# is 5-10 cm, so the middle (headless_course.py --crest-radius changes it).
+CREST_RADIUS = 0.075
+# Slope of the 'measured' course's ramps, deg: the middle of the 20-30 deg the measurements give.
+RAMP_ANGLE = 25.0
+RAMP_ANGLE_RANGE = (20.0, 30.0)
+
+
+def measured_track(angle=None):
+    """The measured course with its ramps at `angle` deg (default RAMP_ANGLE)."""
+    return hill_track(RAMP_ANGLE if angle is None else angle, heights=(0.195, 0.195), first_top=0.52,
+                      plateau=0.0, crest_radius=CREST_RADIUS)
+
+
+TRACKS['baseline'] = hill_track(30.0)
+TRACKS['measured'] = measured_track()
 
 
 def track_points(layout=None):
     """The points of a track layout (default TRACK_LAYOUT)."""
     return TRACKS[layout or TRACK_LAYOUT]
 TRACK_WIDTH = 0.45
+# Optional ridges (cleats) across the sloped panels, for the teeth to hook onto: (spacing along the
+# slope, height), in m, or None. headless_course.py --cleats. Not on the real course (yet).
+CLEATS = None
+CLEAT_THICKNESS = 0.005
 TRACK_THICKNESS = 0.05   # thick, so a module pressed hard into a panel cannot tunnel through it
 START_X = -0.06          # x of the snakes' front ends at the start, just before the track
 
@@ -93,7 +180,7 @@ MAZE_GAP = 0.3
 MAZE_SEGMENTS = 4             # number of straight legs
 MAZE_SEGMENT_LENGTH = 0.6     # length of one leg along its centre line
 MAZE_ANGLE = math.radians(30) # each leg turns this much left, then right, ...
-MAZE_WIDTH = 0.30             # free width of the corridor (the real maze, user 2026-11-20; was 0.15)
+MAZE_WIDTH = 0.50             # free width of the corridor (project report, 2026-11-21; was 0.30, 0.15)
 PLATE_HEIGHT = 0.2
 PLATE_THICKNESS = 0.02
 
@@ -101,6 +188,17 @@ PLATE_THICKNESS = 0.02
 FRICTION_FLOOR = 0.5
 FRICTION_TRACK = 0.6
 FRICTION_PLATES = 0.3
+# The hill ramps are covered in a soft, squishy foam that the teeth dig into when the robot climbs
+# (user, 2026-11-22; earlier described as fairly solid, like silicone or sandpaper). Estimates, not
+# measured: contact stiffness 1 MPa (soft foam; the other surfaces 3 GPa), the rubber teeth 1.1 and
+# the PLA parts 0.8 on it. Plain friction cannot model teeth digging in. Raising the teeth friction
+# to 2 or 3 did not change where the snake stopped on the measured hill, so 1.1 stays.
+# TRACK_GRIP = False gives the hard track used before (3 GPa, FRICTION_TRACK and TEETH_FRICTION).
+TRACK_GRIP = True
+GRIP_STIFFNESS = 1.0e6        # Pa, Young's modulus of the contact with the ramp surface
+GRIP_FRICTION = 0.8           # PLA parts on the ramp surface
+GRIP_TEETH_FRICTION = 1.1     # rubber (TPU) teeth on the ramp surface
+HARD_STIFFNESS = 3.0e9        # Pa, every other contact
 # Friction of the V5 teeth, printed in rubber-like TPU (snake_module.RUBBER_TEETH), on every surface.
 # The snake stands on the tips of its teeth, so this sets most of its grip. Estimate: TPU 95A on
 # hardwood 0.70 - 0.80 (TPU 85A 0.80 - 0.90, plastic glides about 0.30) in QIDI's table,
@@ -145,6 +243,16 @@ def add_hill_track(material, y=0.0, start_x=0.0, points=None):
         cz = (z0 + z1) / 2 - math.cos(angle) * TRACK_THICKNESS / 2
         add_box((length / 2, TRACK_WIDTH / 2, TRACK_THICKNESS / 2), (cx, y, cz),
                 agx.EulerAngles(0, -angle, 0), material, agxRender.Color(0.15, 0.15, 0.15, 1.0))
+        if CLEATS and abs(angle) > 1e-6:   # ridges across the sloped panels
+            spacing, height = CLEATS
+            ux, uz = math.cos(angle), math.sin(angle)      # along the panel
+            nx, nz = -math.sin(angle), math.cos(angle)     # out of its top surface
+            d = spacing / 2
+            while d < length - CLEAT_THICKNESS:
+                px, pz = start_x + s0 + ux * d + nx * height / 2, z0 + uz * d + nz * height / 2
+                add_box((CLEAT_THICKNESS / 2, TRACK_WIDTH / 2, height / 2), (px, y, pz),
+                        agx.EulerAngles(0, -angle, 0), material, agxRender.Color(0.35, 0.35, 0.35, 1.0))
+                d += spacing
     return start_x + points[-1][0]
 
 
@@ -178,17 +286,22 @@ def add_zigzag_maze(material, start_x, y=0.0):
     return centre
 
 
-def set_friction(snake, material, friction):
+def set_friction(snake, material, friction, teeth_friction=None, stiffness=None):
+    """Contacts between the snake and one scene material: `friction` for the PLA parts,
+    `teeth_friction` (default TEETH_FRICTION) for the rubber teeth, `stiffness` (default HARD_STIFFNESS)
+    the Young's modulus of the contact."""
     manager = sim().getMaterialManager()
+    teeth_friction = TEETH_FRICTION if teeth_friction is None else teeth_friction
+    stiffness = HARD_STIFFNESS if stiffness is None else stiffness
     if not snake.wheels:
         pairs = [(m, friction) for m in [snake.material] + snake.end_materials]
         if getattr(snake, 'teeth_material', None) is not None:
-            pairs.append((snake.teeth_material, TEETH_FRICTION))
+            pairs.append((snake.teeth_material, teeth_friction))
         for snake_material, mu in pairs:
             cm = manager.getOrCreateContactMaterial(snake_material, material)
             cm.setFrictionCoefficient(mu)
             cm.setUseContactAreaApproach(True)
-            cm.setYoungsModulus(3E9)
+            cm.setYoungsModulus(stiffness)
             cm.setFrictionModel(agx.IterativeProjectedConeFriction(agx.FrictionModel.DIRECT))
         return
     # wheels: every part has its own material, so its friction can follow the part's own x axis
@@ -196,7 +309,7 @@ def set_friction(snake, material, friction):
     for body, geometry in snake.contact_parts():
         cm = manager.getOrCreateContactMaterial(geometry.getMaterial(), material)
         cm.setUseContactAreaApproach(True)
-        cm.setYoungsModulus(3E9)
+        cm.setYoungsModulus(stiffness)
         cm.setFrictionModel(agx.OrientedBoxFrictionModel(body.getFrame(), agx.Vec3.X_AXIS(),
                                                          agx.FrictionModel.DIRECT))
         cm.setFrictionCoefficient(WHEEL_ROLLING_FRICTION, agx.ContactMaterial.PRIMARY_DIRECTION)
@@ -297,7 +410,10 @@ def add_snake(name, front_x, y, situation, auto_slope, floor, track, plates):
     robot.setPosition(front_x - robot.nose, y, robot.bottom + 0.004)
     add(robot)
     set_friction(robot, floor, FRICTION_FLOOR)
-    set_friction(robot, track, FRICTION_TRACK)
+    if TRACK_GRIP:
+        set_friction(robot, track, GRIP_FRICTION, GRIP_TEETH_FRICTION, GRIP_STIFFNESS)
+    else:
+        set_friction(robot, track, FRICTION_TRACK)
     set_friction(robot, plates, FRICTION_PLATES)
 
     controller = GaitController(robot, situation=situation, auto_slope=auto_slope, sensing=SENSING)
