@@ -21,8 +21,11 @@ The robot is pitch-yaw-pitch-yaw-pitch, which is the simulation's `PYPYP` snake.
 | Hilltops | nothing | "crest" gait: 40° wave plus every pitch joint bent 5° down (tuned for the 0.75 kg robot) | pitch offset in the order to the motor board |
 | Choosing the gait | by hand | from the slope of the body | from both IMUs and the joint angles |
 | Steering on a hilltop or in a valley | up to 30° | at most 10° in the crest and valley gaits (full lock on top of their big wave rolled it over) | the same, `SIM_BIG_WAVE_STEER_DEG` |
+| Limits | amplitude 0–45°, steering ±30° | – | amplitude 0–60°, steering ±60° (`MAX_AMP_DEG`, `MAX_STEER_DEG` on both boards, and the dashboard sliders), as in the project report. Line following still steers at most 30° (`LINE_MAX_STEER_DEG`), as tested |
 
-Phase lag (120°) already matched. Speed stays on the slider. The simulation runs the wave on the clock exactly like `snake_motor.ino` does, and uses **0.45 Hz** for this snake. Its servos are modelled as DC motors at 5 V, which have less torque the faster they turn: with a 35° valley wave at 0.55 Hz the snake got stuck at the foot of the 14° ramp in 2 of 4 weight settings; with 45° at 0.45 Hz it finished in all 4. Start at 0.45–0.5 Hz on the robot.
+Phase lag (120°) already matched, except in the valley gait, which uses 90°. On the measured course
+the simulated robot stayed stuck in the valley at 120° and got out at 90°, as the real robot did
+when its operator lowered the lag. Speed stays on the slider. The simulation runs the wave on the clock exactly like `snake_motor.ino` does, and uses **0.45 Hz** for this snake. Its servos are modelled as DC motors at 5 V, which have less torque the faster they turn: with a 35° valley wave at 0.55 Hz the snake got stuck at the foot of the 14° ramp in 2 of 4 weight settings; with 45° at 0.45 Hz it finished in all 4. Start at 0.45–0.5 Hz on the robot.
 
 The wave direction is the one change that alters what the robot does with "Sim gait" off. **Check it first** (below).
 
@@ -86,7 +89,11 @@ Four times a second, as in the simulation:
 1. **Slope.** Each IMU gives the tilt of its own end, which rocks with the wave. The joint angles from the motor board turn that into the slope of the whole body: the line from the last joint to the first, which is what the simulation measures. Two IMUs give two answers, which are averaged.
 2. **Bend.** The simulation feels a hilltop or a valley through the ground contacts under the snake. The robot cannot, so it compares the two halves of its body: the slope of the front half (front IMU through joints 0–2) minus the slope of the rear half (rear IMU through joints 2–4). The front pointing higher than the rear is a valley, lower is a hilltop. The wave bends the body as well, so this is averaged over exactly one wave cycle (from the Speed slider), where the wave's own bending cancels. It needs both IMUs; if one is missing it falls back to the older rule, the slope minus its own average over about 20 s (`SIM_BEND_TAU_S`). `SIM_BEND_FROM_HALVES = false` uses the older rule always. The serial status line says which one is in use.
 3. **Choice.** The simulation's thresholds: uphill or downhill beyond ±8°, flat within ±4°, crest or valley when the bend passes ±8°. A gait is kept for at least 3 s.
-4. **Maze.** With line following on and the camera having seen the tape line in the last 5 s (`SIM_MAZE_LINE_MS`), the simulation's maze gait is used, whatever the slope (entering the maze, the tail is often still on the last ramp): a 20° wave, because the bigger one rolled the snake over between the walls. The tape line only runs through the maze, so seeing it means the snake is in the maze. Turn line following on for the whole course run: on the hills it sees no line and goes straight.
+4. **Maze.** The simulation's maze gait is a 20° wave, because the bigger one rolled the snake over between the walls. Two things switch to it:
+   - **IR auto-steer** ("Auto-steer (IR)" on the dashboard, `SIM_MAZE_WITH_IR`) on flat ground. The two Sharp IR sensors steer the snake away from the closer wall.
+   - **Line following** (`SIM_MAZE_WITH_LINE`), with the camera having seen the tape line in the last 5 s (`SIM_MAZE_LINE_MS`), whatever the slope: entering the maze, the tail is often still on the last ramp. The tape line only runs through the maze, so seeing it means the snake is in the maze. Line following can stay on for the whole course run: on the hills it sees no line and goes straight.
+
+   Auto-steer and line following are never on together: ticking one unticks the other. "Stop at obstacle" (IR, 15 cm) works with either.
 
 ## Not tested, and known gaps
 

@@ -23,19 +23,119 @@ Other options: `--design v3` (the earlier robot), `--head-mass` / `--tail-mass` 
 In the viewer, keys 1–5 switch scene: 1 hills, 2 maze, 3 hills and maze, 4 hills and maze with a normal
 PYPYP next to one that slithers, 5 hills and maze on the flat-start track layout.
 
-There are two hill track layouts (`TRACKS` in `environment/course_scene.py`):
+Video clips and pictures, recorded without opening a window (AGX's own video capture and ffmpeg):
 
-- `plateau` (the default, the real course): an 11° hill 0.12 m high, then a 14° ramp up to a flat top
-  0.8 m long and 0.15 m high, and down again;
-- `flat-start`: a flat 0.8 m panel first, then the same two hills with a sharp second top.
+``
+& "$env:PYTHONHOME\python.exe" -B .\environment\record_clip.py --scene hills --ramp-angle 22 --view side --time 420 --out clips\hills_side.mp4 --stills 60 200
+``
 
-Pick one with `TRACK_LAYOUT`, or `--track flat-start` in the headless runner. The log's `run.json`
-records which one a run used.
+The camera follows the snake (`--view follow`, `side` or `top`, or `overview` for the whole course), and a line at
+the top shows the simulated time and the gait in use. `--stills` saves PNG pictures at those simulated times, next to
+the video. `--speed 8` makes the video play eight times faster than real time. The robot (PYPYP, with the firmware's
+gait choice) is the default snake. Rendering makes it slower than real time: about 4 s per simulated second at 1920×1080.
+
+The hill track has four layouts (`TRACKS` in `environment/course_scene.py`):
+
+- `measured` (the default): the real course as measured on 2026-11-22.
+  - Ramps: both hills 0.195 m high. The measurements give different slopes, so the ramp is taken as
+    20–30°: 25° by default (`RAMP_ANGLE`), any other with `--ramp-angle <deg>`.
+  - Hilltops: rounded. The first hill has a flat top 0.52 m long and the second a rounded top. The
+    rounding can't be measured; the estimate is a radius of 5–10 cm (`CREST_RADIUS`, 7.5 cm, or
+    `--crest-radius <m>`).
+  - With sharp tops, every simulated gait stuck on the first hilltop. Rounded or flat ones get it
+    over, as on the real course;
+- `baseline`: the course in the project report, every slope 30°. The report gives no
+  heights, so they are the earlier ones: a hill 0.12 m high with a sharp top, then one 0.15 m high
+  with a 0.8 m flat top;
+- `plateau`: the earlier course, an 11° hill 0.12 m high, then a 14° ramp up to a flat top 0.8 m long and
+  0.15 m high, and down again;
+- `flat-start`: a flat 0.8 m panel first, then 11° and 14° hills with a sharp second top.
+
+Pick one with `TRACK_LAYOUT`, or `--track plateau` in the headless runner; `--hill-angle <deg>`
+(with `--hill-heights h1 h2`, `--plateau <m>`, `--first-top <m>` and `--crest-radius <m>`) builds
+hills at any slope. The log's `run.json` records
+which track a run used.
+
+The ramps are covered in soft foam that the teeth dig into (`TRACK_GRIP` in `course_scene.py`).
+The values are estimates, not measured: contact stiffness 1 MPa, rubber teeth 1.1, PLA parts 0.8.
+Plain friction can't model teeth digging in. On the measured hill, teeth friction 2 or 3 didn't
+change where the snake stopped.
+`--hard-track` gives the hard track used before; `--ramp-teeth-friction` and `--ramp-stiffness` change it.
 
 The maze has four straight legs of 0.6 m, turning 30° left, then right, and so on, between walls 0.2 m
-high and 0.30 m apart (`MAZE_WIDTH`, or `--maze-width`). With `--sensing robot` the snakes switch to the
-maze gait when the camera would see the tape line, which starts at the maze entrance; the camera is
-assumed to look 0.15 m ahead of the head (`CAMERA_VIEW_AHEAD`).
+high and 0.50 m apart (`MAZE_WIDTH`, or `--maze-width`; the report's corridor). With `--sensing robot` the
+snakes switch to the maze gait when the camera would see the tape line, which starts at the maze
+entrance; the camera is assumed to look 0.15 m ahead of the head (`CAMERA_VIEW_AHEAD`).
+
+### The measured course
+
+On the measured course (`--sensing robot`, PYPYP, logs in `runs/2026-11-22`), the simulated robot
+behaves like the real one from 20° to 22°. It gets over the rounded first hilltop, then sticks in the
+valley with the old 120° valley lag. With a 90° lag it gets out, as the real robot did when its
+operator lowered the lag:
+
+| Ramp | Valley lag 120° (old table) | Valley lag 90° (the table now) |
+|---|---|---|
+| 20° | 1 of 2 out of the valley (128 s) | 2 of 2 out (47–49 s), both finished |
+| 22° | 0 of 3 | 3 of 3 out (69–100 s); 2 finished on the track |
+| 25° | 0 of 2 (stuck at the foot of the first ramp) | 1 of 2 through the valley, then off the track |
+| 30° | 0 of 2 (stuck at the foot of the first ramp) | 0 of 2 (the same) |
+
+- **20–22°:** at 22°, a 70° lag also worked (3 of 3 out, 82–129 s). The real robot spent about 120 s in
+  the valley at 90° and about 50 s at 70° with 60° amplitude.
+- **25–30°:** the simulated robot can't get from the floor onto the first ramp, although the real
+  robot climbed it. So the simulation is still pessimistic at the steep end of the range.
+
+Things that turned out to matter, or not:
+
+- **Hilltop shape matters.** With sharp tops every simulated gait stuck on the first hilltop; rounded
+  or flat tops get it over (`runs/2026-11-22/hilltop-shape`).
+- **Teeth friction doesn't.** Values of 1.1, 2 and 3 on the foam all gave the same result.
+- **Wave direction:** the firmware's tail→head wave (`CATERPILLAR_WAVE` = +1) crawls head first. The
+  first sketch's head→tail wave crawls tail first, at any friction (`runs/2026-11-22/wave-direction`).
+
+### Can the snake cross the report's course?
+
+Not the hills, in the simulation (0.75 kg, rubber teeth, the gait choice from exact simulation data):
+
+| Hills | PPYPP | PYPYP |
+|---|---|---|
+| 30°, 0.12 m and 0.15 m (the baseline) | stuck at the first ramp | stuck at the first ramp |
+| 30°, 0.07 m or 0.09 m | stuck | stuck |
+| 30°, 0.05 m | crosses (even, tail-heavy, bare) | crosses (even, tail-heavy, bare) |
+| 20–25°, 0.12 m and 0.15 m | stuck | stuck (20° with one long ramp only: crosses) |
+| 17.5°, 0.12 m and 0.15 m | 1 of 2 weight settings | 0 of 2 |
+| 15°, 0.12 m and 0.15 m | 4 of 4 | 2 of 4 |
+| 11° and 14° (the earlier course) | 4 of 4 | 4 of 4 |
+
+At 30° nothing tried got the snake up a 0.12 m hill: bigger, smaller, longer, shorter or slower waves,
+bent offsets, ideal (stronger) servos, friction 1.5, or the bare 0.61 kg snake. The furthest any of
+them got was the head over the top of the first hill with the tail still on the floor. A 30° hill is
+crossed only when it is low enough for the 0.55 m snake to bridge it (5 cm). The 0.50 m maze is no
+problem (PPYPP 208–222 s, PYPYP 266–269 s). Logs: `runs/2026-11-21/feasibility`.
+
+Comparing ramp angles on the grippy ramp surface with the robot's own gait choice (`--sensing robot`,
+four weight settings, hills 0.12 m and 0.15 m high): PYPYP crossed 4 of 4 at 10°, 3 at 12.5°, 2 at 15°
+and none at 20° or 30°; PPYPP crossed 4 of 4 up to 15° and none at 20° or 30°. A 0.3 m flat top on the
+first hill (`--first-top 0.3`) got 20° over the first hill; PPYPP then crossed 2 of 4, PYPYP none. So
+about 10° is the steepest ramp the robot crossed every time at these heights. Logs:
+`runs/2026-11-21/slope-comparison`.
+
+Steeper ramps (scratch experiments, not in the simulation code; scripts and logs in
+`runs/2026-11-21/steeper-ramps`). One-way claws on the teeth and plates (friction 2.0 sliding backward,
+0.3 otherwise) were the only thing that helped. With the robot's own gait choice, PYPYP crossed 15° in
+4 of 4 (2 of 4 without) and PPYPP crossed 20° in 3 of 4 (0 without). Nothing crossed 30°. Things that did
+not help at 20° or 30°:
+
+- an inchworm gait (pitch joints arching together), even with claws;
+- 2× or 4× the servo stall torque;
+- seven modules;
+- 5 or 10 mm ridges across the ramps.
+
+With the robot's default gait (20°, 0.5 Hz, 120° lag, no switching), the simulated PYPYP never got onto
+a 30° ramp at 20°, 30° or 45° amplitude, and at 20° it didn't cross 10° or 15° either. Logs:
+`runs/2026-11-21/steeper-ramps/robot-gait`. These results are on assumed sharp-topped hills; see "The
+measured course" above for the real geometry.
 
 ### How the wave runs
 
