@@ -87,13 +87,13 @@ const float CENTER_US   = 1500.0;
 const float US_PER_DEG  = 1500.0 / 180.0;     // ~8.3 us per degree
 const float MIN_US      = 750.0;
 const float MAX_US      = 2250.0;
-const float MAX_AMP_DEG = 45.0;
+const float MAX_AMP_DEG = 60.0;               // gait amplitude 0-60 deg (was 45)
 
 // ---- Steering ----
 // Steering bends all yaw joints the same way. Check: send +15 steering;
 // if the snake turns LEFT, set STEER_SIGN = -1.
 const float STEER_SIGN     = 1.0;
-const float MAX_STEER_DEG  = 30.0;
+const float MAX_STEER_DEG  = 60.0;            // steering -60..60 deg (was 30)
 const float STEER_RATE_DPS = 30.0;            // max change in steering per second
 
 // ---- SIM: caterpillar wave direction and pitch offset ----
