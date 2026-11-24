@@ -95,7 +95,8 @@
        The slope is worked out from both IMUs and the joint angles the motor
        board reports. For that the IMUs must be calibrated, and the pitch
        joints must have the right sign (motor board, 'p' command).
-     - With "Auto-steer (IR)" on and flat ground it uses the simulation's maze
+     - With "Auto-steer (IR)" on and flat ground, or with line following on
+       and the tape line seen in the last 5 s, it uses the simulation's maze
        gait (a smaller wave, so the snake does not roll over between walls).
    With "Sim gait" off, everything works as before.
    Use snake_motor.ino from this folder with it: the old motor sketch ignores
@@ -172,8 +173,8 @@ const float FSR_CONTACT_MV = 400.0;           // above this = touching the groun
 const float FSR_ALPHA      = 0.5;
 
 // ---- Decisions ----
-const float MAX_AMP_DEG      = 45.0;
-const float MAX_STEER_DEG    = 30.0;
+const float MAX_AMP_DEG      = 60.0;          // gait amplitude 0-60 deg (was 45)
+const float MAX_STEER_DEG    = 60.0;          // steering -60..60 deg (was 30): dashboard and IR
 const float AUTO_KP          = 1.0;           // IR auto-steer: deg per cm left/right difference
 const float OBSTACLE_STOP_CM = 15.0;
 
@@ -183,6 +184,7 @@ const int      CAM_TX_PIN     = 27;           // not connected (the UART driver 
 const uint32_t CAM_BAUD       = 115200;       // MUST match WIRE_BAUD in snake_camera_line.ino
 const uint16_t LINE_UDP_PORT  = 4210;         // Wi-Fi backup, MUST match snake_camera_line.ino
 const float    LINE_KP        = 50.0;         // deg of steering when the line is at the picture edge
+const float    LINE_MAX_STEER_DEG = 30.0;     // line following steers at most this much (as tested)
 const float    LINE_SIGN      = 1.0;          // -1 if the snake turns AWAY from the line
 const float    LINE_SMOOTH    = 0.3;          // 0..1: lower = calmer steering, higher = quicker
 const uint32_t LINE_HOLD_MS   = 300;          // line lost: keep the last steering this long ...
@@ -204,12 +206,15 @@ const bool     SIM_CREST_VALLEY = true;       // false = only flat / uphill / do
 //          valleys and the snake got stuck at the foot of the 14 deg ramp (see firmware/README.md).
 const bool     SIM_BEND_FROM_HALVES = true;
 const float    SIM_BEND_TAU_S   = 20.0;       // the older rule: average of the slope over about this long
-// Maze gait: line following on + the camera has seen the tape line in the last SIM_MAZE_LINE_MS
-// -> the simulation's maze gait, whatever the slope. The tape line only runs through the (flat) maze,
-// so seeing it means the snake is in the maze. Not waiting for flat ground: entering the maze the
-// tail is still on the last down-ramp, and the simulated snake then went back to the bigger downhill
-// wave while the line steering turned it into the first corner, and rolled over.
-// (This used IR auto-steer before; the IR sensors are not used.)
+// Maze gait (the simulation's small 20 deg wave for between the walls). Two ways to switch to it:
+//   IR:   "Auto-steer (IR)" on + flat ground. Auto-steer is only switched on for the maze.
+//   Line: line following on + the camera has seen the tape line in the last SIM_MAZE_LINE_MS,
+//         whatever the slope. The tape line only runs through the (flat) maze, so seeing it means
+//         the snake is in the maze. Not waiting for flat ground: entering the maze the tail is still
+//         on the last down-ramp, and the simulated snake then went back to the bigger downhill wave
+//         while the line steering turned it into the first corner, and rolled over.
+// Auto-steer and line following are never on together (ticking one unticks the other).
+const bool     SIM_MAZE_WITH_IR   = true;
 const bool     SIM_MAZE_WITH_LINE = true;
 const uint32_t SIM_MAZE_LINE_MS   = 5000;     // line not seen for this long -> back to the flat gait
 const uint32_t TERRAIN_MS       = 250;        // gait choice 4 times a second, as in the simulation
@@ -558,7 +563,7 @@ void handleCamera(char* body) {
   camSteer = constrain(v[1], -1.0f, 1.0f);
   if (camSeen) {
     lastLineSeenMs = now;
-    float target = constrain(LINE_SIGN * LINE_KP * camSteer, -MAX_STEER_DEG, MAX_STEER_DEG);
+    float target = constrain(LINE_SIGN * LINE_KP * camSteer, -LINE_MAX_STEER_DEG, LINE_MAX_STEER_DEG);
     lineSteerDeg += LINE_SMOOTH * (target - lineSteerDeg);
   } else if (now - lastLineSeenMs > LINE_HOLD_MS) {
     // Line gone for a while: straighten out gently and keep going forward
@@ -716,6 +721,7 @@ void updateTerrain(float dt) {
   if (simActive()) {
     bool crestValley = SIM_CREST_VALLEY && simTable->gaits[SIT_CREST].valid && simTable->gaits[SIT_VALLEY].valid;
     if (terrainOk) wanted = terrain.choose(simSituation, crestValley);
+    if (wanted == SIT_FLAT && SIM_MAZE_WITH_IR && autoSteer) wanted = SIT_MAZE;   // IR: on flat ground
     if (inMaze()) wanted = SIT_MAZE;                      // the line: in the maze, whatever the slope
     if (!simTable->gaits[wanted].valid) wanted = SIT_FLAT;
   }
@@ -1063,10 +1069,10 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
   <button id="m2" onclick="send('mode=2')">Serpentine</button>
   <button id="m3" onclick="send('mode=3')">Sidewind</button>
  </div>
- <div class="row"><div class="lbl">Amplitude</div><input type="range" id="amp" min="0" max="45" step="1"><div class="val" id="ampv">-</div></div>
+ <div class="row"><div class="lbl">Amplitude</div><input type="range" id="amp" min="0" max="60" step="1"><div class="val" id="ampv">-</div></div>
  <div class="row"><div class="lbl">Speed (Hz)</div><input type="range" id="freq" min="0.1" max="2" step="0.1"><div class="val" id="freqv">-</div></div>
  <div class="row"><div class="lbl">Phase lag</div><input type="range" id="lag" min="0" max="180" step="5"><div class="val" id="lagv">-</div></div>
- <div class="row"><div class="lbl">Steering</div><input type="range" id="steer" min="-30" max="30" step="1"><div class="val" id="steerv">-</div></div>
+ <div class="row"><div class="lbl">Steering</div><input type="range" id="steer" min="-60" max="60" step="1"><div class="val" id="steerv">-</div></div>
  <div class="tog">
   <label><input type="checkbox" id="line">Follow line (camera)</label>
   <label><input type="checkbox" id="sim">Sim gait</label>
