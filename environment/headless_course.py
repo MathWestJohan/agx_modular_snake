@@ -12,8 +12,12 @@ e.g. --configs PYPYP PYPYP+slither), --log <folder> (one data log per snake plus
 environment/analyze_run.py), --sensing sim|robot (gait choice from the world, or from the robot's two
 IMUs as its firmware does it), --bend-rule halves|average (with --sensing robot: the firmware's
 crest/valley rule, or the older one), --servo dc|ideal (servo model, snakeapp/snake_control.py),
---teeth-friction <mu> (the rubber TPU teeth; 0 = PLA teeth), --track plateau|flat-start (hill track
-layout; default plateau, the real course), --maze-width <m> (free width of the maze corridor).
+--teeth-friction <mu> (the rubber TPU teeth; 0 = PLA teeth), --track measured|baseline|plateau|flat-start
+(hill track layout; default measured, the real course: 0.195 m high, rounded tops, 20-30 deg, 25 by
+default; baseline is the report's 30 deg course), --ramp-angle <deg> (the measured course at that
+slope), --hill-angle <deg>
+[--hill-heights h1 h2] [--plateau m] [--first-top m] [--crest-radius m] (hills with every slope at that
+angle), --maze-width <m> (free width of the maze corridor).
 """
 import argparse
 import json
@@ -120,8 +124,28 @@ def main():
                         help='servo model (default: snake_control.SERVO_MODEL)')
     parser.add_argument('--maze-width', type=float,
                         help='free width of the maze corridor in m (default course_scene.MAZE_WIDTH)')
+    parser.add_argument('--hard-track', action='store_true',
+                        help='the hard track used before instead of the grippy ramps (course_scene.TRACK_GRIP)')
+    parser.add_argument('--ramp-stiffness', type=float, help="Young's modulus of the ramp surface contact, Pa")
+    parser.add_argument('--ramp-teeth-friction', type=float, help='friction of the rubber teeth on the ramps')
+    parser.add_argument('--hill-angle', type=float,
+                        help='build the hills with every slope at this angle (deg) instead of --track')
+    parser.add_argument('--hill-heights', type=float, nargs=2, default=(0.12, 0.15),
+                        help='with --hill-angle: height of the first and second hill (m)')
+    parser.add_argument('--cleats', type=float, nargs=2, metavar=('SPACING', 'HEIGHT'),
+                        help='ridges across the sloped panels: spacing along the slope and height, m')
+    parser.add_argument('--first-top', type=float, default=0.0,
+                        help='with --hill-angle: length of a flat top on the first hill (m, 0 = sharp)')
+    parser.add_argument('--plateau', type=float, default=0.8,
+                        help='with --hill-angle: length of the flat top of the second hill (m, 0 = sharp)')
+    parser.add_argument('--ramp-angle', type=float,
+                        help='the measured course with its ramps at this angle (deg; default '
+                             'course_scene.RAMP_ANGLE, 25, the middle of the measured 20-30)')
+    parser.add_argument('--crest-radius', type=float,
+                        help='radius of the rounded hilltops, m (0 = sharp): on the measured course '
+                             '(default course_scene.CREST_RADIUS) or with --hill-angle (default sharp)')
     parser.add_argument('--track', choices=sorted(course_scene.TRACKS),
-                        help='hill track layout (default course_scene.TRACK_LAYOUT, the real course)')
+                        help='hill track layout (default course_scene.TRACK_LAYOUT, the measured course)')
     parser.add_argument('--teeth-friction', type=float,
                         help='friction of the rubber (TPU) teeth (default course_scene.TEETH_FRICTION; '
                              '0 = PLA teeth like the rest)')
@@ -144,6 +168,26 @@ def main():
         robot_sensing.BEND_RULE = args.bend_rule
     if args.track:
         course_scene.TRACK_LAYOUT = args.track
+    if args.cleats:
+        course_scene.CLEATS = tuple(args.cleats)
+    if args.hard_track:
+        course_scene.TRACK_GRIP = False
+    if args.ramp_stiffness is not None:
+        course_scene.GRIP_STIFFNESS = args.ramp_stiffness
+    if args.ramp_teeth_friction is not None:
+        course_scene.GRIP_TEETH_FRICTION = args.ramp_teeth_friction
+    if args.ramp_angle is not None or args.crest_radius is not None:
+        if args.ramp_angle is not None:
+            course_scene.RAMP_ANGLE = args.ramp_angle
+            course_scene.TRACK_LAYOUT = 'measured'
+        if args.crest_radius is not None:
+            course_scene.CREST_RADIUS = args.crest_radius
+        course_scene.TRACKS['measured'] = course_scene.measured_track()
+    if args.hill_angle is not None:
+        course_scene.TRACKS['custom'] = course_scene.hill_track(args.hill_angle, tuple(args.hill_heights),
+                                                                args.plateau, first_top=args.first_top,
+                                                                crest_radius=args.crest_radius or 0.0)
+        course_scene.TRACK_LAYOUT = 'custom'
     if args.maze_width is not None:
         course_scene.MAZE_WIDTH = args.maze_width
     if args.teeth_friction is not None:
@@ -210,9 +254,17 @@ def main():
                    friction_track=course_scene.FRICTION_TRACK, lookahead=course_scene.LOOKAHEAD,
                    slither_deg=round(math.degrees(course_scene.SLITHER), 1), gaits_deg=degrees,
                    wave_hz=dict(gait_controller.WAVE_HZ), sensing=course_scene.SENSING,
-                   bend_rule=robot_sensing.BEND_RULE,
+                   bend_rule=robot_sensing.BEND_RULE, cleats=course_scene.CLEATS,
+                   track_surface=(dict(grippy=True, stiffness=course_scene.GRIP_STIFFNESS,
+                                       pla_friction=course_scene.GRIP_FRICTION,
+                                       teeth_friction=course_scene.GRIP_TEETH_FRICTION)
+                                  if course_scene.TRACK_GRIP else dict(grippy=False)),
                    teeth_friction=course_scene.TEETH_FRICTION if snake_module.RUBBER_TEETH else None,
                    track_layout=course_scene.TRACK_LAYOUT if args.scene in ('hills', 'course') else None,
+                   ramp_angle=(course_scene.RAMP_ANGLE if args.scene in ('hills', 'course')
+                               and course_scene.TRACK_LAYOUT == 'measured' else None),
+                   crest_radius=(course_scene.CREST_RADIUS if args.scene in ('hills', 'course')
+                                 and course_scene.TRACK_LAYOUT == 'measured' else None),
                    maze_width=course_scene.MAZE_WIDTH if args.scene in ('maze', 'course') else None,
                    camera_view_ahead=course_scene.CAMERA_VIEW_AHEAD if course_scene.SENSING == 'robot' else None,
                    track=course_scene.track_points() if args.scene in ('hills', 'course') else None,
