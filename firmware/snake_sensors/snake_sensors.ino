@@ -82,6 +82,12 @@
                                 g sim gait on/off
 
   ---------------------------------------------------------------------------
+   DATA LOG: "Start log" on the dashboard records joint angles, IMU tilt,
+   IR distances, the camera line and the gait (20 per second) on the PHONE.
+   "Stop & save" downloads it as a CSV file (opens in Excel / Google Sheets).
+   Empty cell = no reading (e.g. IR sees nothing, line not seen).
+
+  ---------------------------------------------------------------------------
    SIM GAIT (gaits from the simulation) - every change is marked "SIM"
   ---------------------------------------------------------------------------
    This is esp32_code/snake_sensors.ino plus what the simulation needs.
@@ -1084,6 +1090,15 @@ const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
  <div id="msg"></div>
 </div>
 
+<div class="card"><h3>Data log</h3>
+ <div class="tog">
+  <button id="logb" onclick="toggleLog()">● Start log</button>
+  <button id="logd" onclick="saveLog()" disabled>Download again</button>
+ </div>
+ <div class="note" id="logst" style="margin-top:8px">Records joint angles, IMU tilt, IR distances, the camera line and the gait
+  20 times a second, and saves a CSV file on this phone when you stop. Keep the screen on while logging.</div>
+</div>
+
 <div class="card"><h3>Camera line <span id="camst" class="bad">-</span></h3>
  <div id="cam"></div>
  <div class="tog">
@@ -1229,12 +1244,69 @@ function render(){
   $('lp').textContent=d.lp; $('up').textContent=(d.t/1000).toFixed(0);
   drawShape(d); drawChart();
 }
+// ---- Data log: rows are collected here on the phone, saved as CSV on stop ----
+// The columns up to follow_line are the team's original log; amp_deg .. sim_pitch_offset_deg are new
+// (SIM: the gait in use and the Sim-gait choice, to compare real runs with the simulation).
+const MODES=['stop','caterpillar','serpentine','sidewind'];
+const SITS=['flat','uphill','downhill','crest','valley','maze'];
+let log=null, lastCsv=null, lastName='';
+function num(v,dec){ return (v===null||v===undefined||isNaN(v))?'':(+v).toFixed(dec); }   // empty = no reading
+function toggleLog(){
+  const b=$('logb');
+  if(!log){
+    log={rows:[],cols:null,t0:null,prevT:null,gaps:0,start:new Date()};
+    b.textContent='■ Stop & save'; b.style.background='#c62828'; b.style.color='#fff';
+    $('logst').textContent='Recording… waiting for data';
+    return;
+  }
+  const n=Math.max(log.rows.length-1,0), s=log.start, p=x=>String(x).padStart(2,'0');
+  lastName=`snakelog_${s.getFullYear()}-${p(s.getMonth()+1)}-${p(s.getDate())}_${p(s.getHours())}-${p(s.getMinutes())}-${p(s.getSeconds())}.csv`;
+  lastCsv=n?log.rows.join('\n')+'\n':null;
+  const gaps=log.gaps; log=null;
+  b.textContent='● Start log'; b.style.background=''; b.style.color='';
+  $('logd').disabled=!lastCsv;
+  if(!lastCsv){ $('logst').textContent='Nothing recorded (no data arrived)'; return; }
+  saveLog();
+  $('logst').textContent='Saved '+n+' rows as '+lastName+(gaps?' ('+gaps+' gaps where the connection dropped)':'');
+}
+function saveLog(){
+  if(!lastCsv) return;
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([lastCsv],{type:'text/csv'}));
+  a.download=lastName; document.body.appendChild(a); a.click();
+  setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); },1000);
+}
+function logRow(d){
+  if(!log) return;
+  if(log.cols===null){                                    // first row: write the column names
+    log.cols=d.types||''; log.t0=d.t;
+    log.rows.push(['time_s','mode',
+      ...log.cols.split('').map((c,i)=>'J'+(i+1)+(c=='P'?'_pitch':'_yaw')),
+      'steer_deg','front_pitch','front_roll','rear_pitch','rear_roll',
+      'ir_left_cm','ir_right_cm','line_seen','line_pos','line_steer_deg','follow_line',
+      'amp_deg','freq_hz','lag_deg','auto_steer_ir','sim_gait','sim_slope_deg','sim_bend_deg','sim_pitch_offset_deg'].join(','));
+  }
+  if(log.prevT!==null && d.t-log.prevT>250) log.gaps++;   // >5 messages missing
+  log.prevT=d.t;
+  const j=[]; for(let i=0;i<log.cols.length;i++) j.push(num(d.j[i],1));
+  log.rows.push([((d.t-log.t0)/1000).toFixed(2), MODES[d.act], ...j, num(d.steer,1),
+    num(d.fp,1), num(d.fr,1), num(d.rp,1), num(d.rr,1), num(d.irl,1), num(d.irr,1),
+    d.cam?(d.cs?1:0):'', num(d.cpos,2), num(d.lsd,1), d.lf?1:0,
+    num(d.amp,0), num(d.freq,1), num(d.lag,0), d.auto?1:0,
+    d.sa?SITS[d.sit]:'off', num(d.slp,1), num(d.bnd,1), num(d.poff,0)].join(','));
+  const n=log.rows.length-1;
+  if(n%10===0) $('logst').textContent='Recording: '+((d.t-log.t0)/1000).toFixed(0)+' s, '+n+' rows'+
+    (log.gaps?', '+log.gaps+' gaps (connection dropped)':'');
+}
+window.addEventListener('beforeunload',e=>{ if(log){ e.preventDefault(); e.returnValue=''; } });
+
 function status(t,col){ const s=$('status'); s.textContent=t; s.style.background=col; }
 function connect(){
   ws=new WebSocket('ws://'+location.hostname+':81/');
   ws.onopen=()=>status('live','#2e7d32');
   ws.onclose=()=>{ status('disconnected','#c62828'); setTimeout(connect,1000); };
   ws.onmessage=e=>{ last=JSON.parse(e.data);
+    logRow(last);                                         // every message, even if the screen skips one
     if(last.j.length===nj){ hist.push(last.j); if(hist.length>HIST) hist.shift(); }
     if(!pending){ pending=true; requestAnimationFrame(render);} };
 }
