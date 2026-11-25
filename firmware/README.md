@@ -82,6 +82,12 @@ The simulation's gaits and the slope measurement both need this sign: a **negati
 
 For a course run without a phone, set `START_SIM_GAIT = true` in `snake_sensors.ino`.
 
+## Data log
+
+The dashboard's "Data log" card records every reading the robot sends (20 a second) on the phone. "Stop & save" downloads it as `snakelog_<date>_<time>.csv`. Keep the screen on while logging. Empty cell = no reading.
+
+Columns: `time_s`, `mode`, one per joint (`J1_pitch` …), `steer_deg`, front and rear IMU pitch and roll, `ir_left_cm`, `ir_right_cm`, `line_seen`, `line_pos`, `line_steer_deg`, `follow_line` (the team's original log), then `amp_deg`, `freq_hz`, `lag_deg`, `auto_steer_ir`, `sim_gait` (the Sim-gait mode in use, or `off`), `sim_slope_deg`, `sim_bend_deg` and `sim_pitch_offset_deg`.
+
 ## How the gait is chosen
 
 Four times a second, as in the simulation:
