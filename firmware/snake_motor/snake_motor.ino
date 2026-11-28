@@ -130,6 +130,15 @@ float pitchOffsetTargetDeg = 0.0;             // SIM: constant bend of the pitch
 // Gait state
 float ramp = 0.0, phase = 0.0, steerDeg = 0.0;
 float pitchOffsetDeg = 0.0;                   // SIM: pitch offset in use (follows the target slowly)
+// SIM: the offset protocol's changes (snake_sensors.ino SIM_RECOVERY): the first pitch joint bends the
+// head up by headLiftDeg more, and the first, middle and last pitch joints swing headAmpScale,
+// midAmpScale and tailAmpScale of the wave. 0 and 1 = normal. The sensor board keeps every pitch joint
+// within 50 deg of amplitude + bend.
+float headLiftTargetDeg = 0.0;
+float headLiftDeg = 0.0;                      // follows the target at OFFSET_RATE_DPS, like the offset
+float headAmpScale = 1.0, midAmpScale = 1.0, tailAmpScale = 1.0;
+const float MAX_HEAD_LIFT_DEG = 50.0;
+const float MAX_AMP_SCALE = 2.0;
 bool  pitchTest = false;                      // SIM: 'p' command running
 uint32_t pitchTestStart = 0;
 float jointDeg[NUM_JOINTS];
@@ -290,9 +299,30 @@ const char* modeName(Mode m) {
 // simulation on a PC. For pitch-yaw-pitch-yaw-pitch the serpentine and sidewind waves are
 // exactly what they were; the caterpillar wave gets its direction from CATERPILLAR_WAVE
 // and the pitch offset on top.
+int firstPitchJoint() {
+  for (int j = 0; j < NUM_JOINTS; j++) if (TYPE[j] == PITCH) return j;
+  return -1;
+}
+
+int lastPitchJoint() {
+  for (int j = NUM_JOINTS - 1; j >= 0; j--) if (TYPE[j] == PITCH) return j;
+  return -1;
+}
+
 float gaitAngle(int j) {
   float amp = min(amplitudeDeg, MAX_AMP_DEG) * ramp;
-  return simGaitAngle(mode, TYPE[j] == PITCH, j, amp, phaseLagDeg, phase, pitchOffsetDeg * ramp, CATERPILLAR_WAVE);
+  float offset = pitchOffsetDeg * ramp;
+  if (TYPE[j] == PITCH) {                                 // SIM: the offset protocol's changes
+    if (j == firstPitchJoint()) {
+      amp *= headAmpScale;
+      offset += headLiftDeg * ramp;
+    } else if (j == lastPitchJoint()) {
+      amp *= tailAmpScale;
+    } else {
+      amp *= midAmpScale;
+    }
+  }
+  return simGaitAngle(mode, TYPE[j] == PITCH, j, amp, phaseLagDeg, phase, offset, CATERPILLAR_WAVE);
 }
 
 void updateGait(float dt) {
@@ -315,6 +345,8 @@ void updateGait(float dt) {
   float offTarget = (requestedMode == VERTICAL) ? pitchOffsetTargetDeg : 0.0f;
   float offStep = OFFSET_RATE_DPS * dt;
   pitchOffsetDeg += constrain(offTarget - pitchOffsetDeg, -offStep, offStep);
+  float liftTarget = (requestedMode == VERTICAL) ? headLiftTargetDeg : 0.0f;   // SIM: head lift, the same way
+  headLiftDeg += constrain(liftTarget - headLiftDeg, -offStep, offStep);
 
   if (pitchTest && (mode != STOP || requestedMode != STOP || millis() - pitchTestStart >= PITCH_TEST_MS)) {
     pitchTest = false;
@@ -334,8 +366,8 @@ void updateGait(float dt) {
 // CS = XOR of all characters in BODY, as two hex digits (same idea as GPS/NMEA).
 // A line with a wrong checksum is thrown away, so noise can never move a servo.
 //
-//   sensor -> motor:  $S,mode,amp,freq,lag,dir,steer,pitchOffset*CS
-//                     (SIM: pitchOffset is new. Without it, it counts as 0.)
+//   sensor -> motor:  $S,mode,amp,freq,lag,dir,steer,pitchOffset,headLift,headAmpScale,midAmpScale,tailAmpScale*CS
+//                     (SIM: pitchOffset and the last four are new. Without them: 0, 0, 1, 1, 1.)
 //   motor -> sensor:  $J,activeMode,ramp,steer,servoOk,types,a1,a2,...*CS
 
 uint8_t xorSum(const char* s) {
@@ -359,12 +391,12 @@ char* checkFrame(char* line) {
 }
 
 void handleOrder(char* body) {
-  // body = "S,mode,amp,freq,lag,dir,steer[,pitchOffset]"
-  float v[7];
+  // body = "S,mode,amp,freq,lag,dir,steer[,pitchOffset[,headLift,headAmpScale[,midAmpScale,tailAmpScale]]]"
+  float v[11];
   int n = 0;
   char* tok = strtok(body, ",");
   if (!tok || strcmp(tok, "S") != 0) { badFrames++; return; }
-  while (n < 7 && (tok = strtok(nullptr, ","))) v[n++] = atof(tok);
+  while (n < 11 && (tok = strtok(nullptr, ","))) v[n++] = atof(tok);
   if (n < 6) { badFrames++; return; }
 
   requestedMode  = (Mode)constrain((int)v[0], 0, 3);
@@ -374,6 +406,10 @@ void handleOrder(char* body) {
   travelDir      = (v[4] < 0) ? -1 : 1;
   steerTargetDeg = constrain(v[5], -MAX_STEER_DEG, MAX_STEER_DEG);
   pitchOffsetTargetDeg = (n >= 7) ? constrain(v[6], -MAX_PITCH_OFFSET_DEG, MAX_PITCH_OFFSET_DEG) : 0.0f;   // SIM
+  headLiftTargetDeg = (n >= 9) ? constrain(v[7], -MAX_HEAD_LIFT_DEG, MAX_HEAD_LIFT_DEG) : 0.0f;              // SIM
+  headAmpScale      = (n >= 9) ? constrain(v[8], 0.0f, MAX_AMP_SCALE) : 1.0f;
+  midAmpScale       = (n >= 11) ? constrain(v[9], 0.0f, MAX_AMP_SCALE) : 1.0f;
+  tailAmpScale      = (n >= 11) ? constrain(v[10], 0.0f, MAX_AMP_SCALE) : 1.0f;
 
   if (!linkSeen) Serial.println("Sensor board connected - it is in control now");
   linkSeen = true;

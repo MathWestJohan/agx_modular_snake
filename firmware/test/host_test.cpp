@@ -6,6 +6,7 @@
 //   host_test slope    body slope from random joint angles and tilts }  (snakeapp/robot_sensing.py
 //   host_test terrain  filtered slope and bend over a slope sequence }   runs these in the simulation)
 //   host_test halves   front/rear-halves bend, and its average over a wave cycle }
+//   host_test recovery the offset protocol (stuck search) over a scripted 160 s     }
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -268,6 +269,95 @@ void halves() {
     }
 }
 
+// keep in step with python_recovery() in compare_with_sim.py: 640 samples of 0.25 s, gait amplitude
+// 45 deg and lag 120 deg in both gaits
+//   0-299   valley at 0.45 Hz, the body's shape only wobbling (stuck: tries change after change)
+//   300-359 valley, the front half tilting up (progress: the change in use works and is kept)
+//   360-559 hilltop at 0.8 Hz, stuck, the IR seeing nothing (the whole list, then bigger changes)
+//   560-639 flat ground
+// Prints: sample, state, head lift, wave share of the first/middle/last pitch joint, lag, direction.
+void recovery() {
+    simterrain::Recovery r;
+    int sit = SIT_VALLEY;
+    for (int k = 0; k < 640; ++k) {
+        int want = k < 360 ? SIT_VALLEY : (k < 560 ? SIT_CREST : SIT_FLAT);
+        if (want != sit) { r.stop(); sit = want; }
+        const float hz = sit == SIT_VALLEY ? 0.45f : 0.8f;
+        float front, rear, ir;
+        if (sit == SIT_VALLEY) {
+            front = (float)(10.0 + 0.5 * sin(k * 0.7) + (k >= 300 ? 0.3 * (k - 300) : 0.0));
+            rear = (float)(-3.0 + 0.3 * sin(k * 1.3));
+            ir = (float)(30.0 + 0.5 * sin(k * 0.9));
+        } else {
+            front = (float)(-10.0 + 0.4 * sin(k * 0.7));
+            rear = (float)(8.0 + 0.4 * sin(k * 1.1));
+            ir = NAN;
+        }
+        r.update(k * 0.25f, sit, hz, front, rear, ir);
+        printf("%d %d %.2f %.3f %.3f %.3f %.2f %d\n", k, (int)r.state, r.headLiftDeg(), r.ampScale(0, 45.0f),
+               r.ampScale(1, 45.0f), r.ampScale(2, 45.0f), r.lagDeg(120.0f), r.dir());
+    }
+}
+
+void recoveryChecks() {
+    using R = simterrain::Recovery;
+    const auto stuckValley = [](R& r, int& k, int until) {   // nothing changes in the valley
+        for (; k < until; ++k) r.update(k * 0.25f, SIT_VALLEY, 0.45f, 10.0f, -3.0f, 30.0f);
+    };
+    R r;
+    int k = 0;
+    for (; k < 80 && r.state == R::NONE; ++k) r.update(k * 0.25f, SIT_VALLEY, 0.45f, 10.0f, -3.0f, 30.0f);
+    check(r.state == R::TRYING && r.candidate() == 0, "offset protocol: stuck in the valley -> tries the head lift");
+    near(k, 63, 0.5, "offset protocol: after 7 wave cycles of samples (6 compared)");
+    check(r.headLiftDeg() == 20.0f && r.ampScale(0, 45) == 0.5f && r.ampScale(2, 45) == 1.0f && r.dir() == 1 &&
+              r.frozen() && r.lagDeg(90) == 90,
+          "offset protocol: head lift = first pitch joint +20 deg, half its wave, still forward, gait choice waits");
+    const int started = k;
+    for (; k < 200 && r.candidate() == 0; ++k) r.update(k * 0.25f, SIT_VALLEY, 0.45f, 10.0f, -3.0f, 30.0f);
+    near(k - started, 36, 1.0, "offset protocol: each change tried for 4 wave cycles (36 samples at 0.45 Hz)");
+    check(r.candidate() == 1 && r.lagDeg(90) == 70 && r.headLiftDeg() == 0 && r.ampScale(0, 45) == 1.0f,
+          "offset protocol: no progress -> next change, lag 70 deg");
+    for (; k < 400 && r.candidate() != 5; ++k) r.update(k * 0.25f, SIT_VALLEY, 0.45f, 10.0f, -3.0f, 30.0f);
+    check(r.dir() == -1 && r.frozen(), "offset protocol: the sixth valley change backs off");
+    for (; k < 800 && r.round() == 0; ++k) r.update(k * 0.25f, SIT_VALLEY, 0.45f, 10.0f, -3.0f, 30.0f);
+    check(r.round() == 1 && r.candidate() == 0 && r.headLiftDeg() == 30.0f && fabsf(r.ampScale(0, 45) - 0.25f) < 1e-6f,
+          "offset protocol: list done -> again from the start, every change 1.5x bigger");
+    for (; k < 2000 && r.round() < 2; ++k) r.update(k * 0.25f, SIT_VALLEY, 0.45f, 10.0f, -3.0f, 30.0f);
+    stuckValley(r, k, k + 2000);
+    check(r.round() == 2, "offset protocol: at most 3 rounds");
+    r.stop();
+    check(r.state == R::NONE && r.headLiftDeg() == 0 && r.dir() == 1 && r.ampScale(1, 45) == 1.0f && r.lagDeg(120) == 120,
+          "offset protocol: stop() -> normal gait");
+
+    // progress during a change: kept, and tried first the next time
+    R learn;
+    k = 0;
+    for (; k < 400 && learn.candidate() != 1; ++k) learn.update(k * 0.25f, SIT_VALLEY, 0.45f, 10.0f, -3.0f, 30.0f);
+    float front = 10.0f;
+    for (int i = 0; i < 60; ++i, ++k) learn.update(k * 0.25f, SIT_VALLEY, 0.45f, front += 0.3f, -3.0f, 30.0f);
+    check(learn.state == R::KEEPING && learn.candidate() == 1 && !learn.frozen() && learn.lagDeg(90) == 70,
+          "offset protocol: the shape moves -> the change is kept (and the gait choice may switch again)");
+    learn.stop();
+    for (int i = 0; i < 80 && learn.state == R::NONE; ++i, ++k) learn.update(k * 0.25f, SIT_VALLEY, 0.45f, front, -3.0f, 30.0f);
+    check(learn.state == R::TRYING && learn.candidate() == 1, "offset protocol: stuck there again -> tries what worked first");
+
+    R moving;
+    for (int i = 0; i < 400; ++i) moving.update(i * 0.25f, SIT_VALLEY, 0.45f, 10.0f + 0.2f * i, -3.0f, 30.0f);
+    check(moving.state == R::NONE, "offset protocol: shape changing -> not stuck");
+    R crest;
+    int j = 0;
+    for (; j < 100 && crest.state == R::NONE; ++j) crest.update(j * 0.25f, SIT_CREST, 0.8f, -10.0f, 8.0f, NAN);
+    check(crest.state == R::TRYING && crest.lagDeg(120) == 90 && crest.headLiftDeg() == 0,
+          "offset protocol: stuck on a hilltop -> lag 90 first, no head lift");
+    for (; j < 2000 && !(crest.round() == 2 && crest.candidate() == 3); ++j)
+        crest.update(j * 0.25f, SIT_CREST, 0.8f, -10.0f, 8.0f, NAN);
+    near(crest.ampScale(0, 45.0f), 50.0 / 45.0, 1e-5,
+         "offset protocol: 'reach down in front' x2.25 would be 75 deg -> capped at 50 deg");
+    R flat;
+    for (int i = 0; i < 400; ++i) flat.update(i * 0.25f, SIT_FLAT, 0.45f, 0.0f, 0.0f, 50.0f);
+    check(flat.state == R::NONE, "offset protocol: never on flat ground");
+}
+
 void halvesChecks() {
     // a straight snake lying on flat ground: no bend
     const float straight[5] = {0, 0, 0, 0, 0};
@@ -313,9 +403,14 @@ int main(int argc, char** argv) {
         halves();
         return 0;
     }
+    if (strcmp(mode, "recovery") == 0) {
+        recovery();
+        return 0;
+    }
     slopeChecks();
     terrainChecks();
     halvesChecks();
+    recoveryChecks();
     tableChecks();
     waveChecks();
     printf("%s\n", failures == 0 ? "all checks passed" : "SOME CHECKS FAILED");

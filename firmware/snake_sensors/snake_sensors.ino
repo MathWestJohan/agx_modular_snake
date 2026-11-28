@@ -224,6 +224,21 @@ const bool     SIM_MAZE_WITH_IR   = true;
 const bool     SIM_MAZE_WITH_LINE = true;
 const uint32_t SIM_MAZE_LINE_MS   = 5000;     // line not seen for this long -> back to the flat gait
 const uint32_t TERRAIN_MS       = 250;        // gait choice 4 times a second, as in the simulation
+// Offset protocol = the stuck search (simulation: snakeapp/recovery.py; numbers and changes in
+// sim_terrain.h, rec::). Stuck in the crest or valley gait = the shape of the body against gravity
+// (front-half and rear-half slope) and the IR distance ahead have not changed for 6 wave cycles. Then it
+// tries one gait change after the other, 4 wave cycles each, the gait choice waiting meanwhile:
+//   valley:  head lift, lag 70 (as in real run 2), push from the rear, head lift + lag 70, bigger middle,
+//            back off, push from the rear + lag 70
+//   hilltop: lag 90, push from the rear, smaller middle, reach down in front, back off,
+//            push from the rear + lag 90
+// A change after which the shape moved is kept while it works and tried first the next time on that
+// terrain; after the whole list, every change again 1.5x bigger (3 rounds, at most 50 deg per joint).
+// In the simulation this got the robot over both hills in 9 of 11 runs (the old fixed head lift ->
+// lag 70 -> back off: 1 of 5). Needs the motor board from this folder (the order's 8th-11th numbers:
+// head lift and the wave share of the first, middle and last pitch joint). Only with "Sim gait" on and
+// going forward.
+const bool     SIM_RECOVERY     = true;
 const float    SIM_BIG_WAVE_STEER_DEG = 10.0; // steering limit in the crest / valley gaits: full lock on
                                               // top of their big wave rolled the simulated snake over
 
@@ -296,6 +311,9 @@ int      slopeN = 0;
 float    halvesSum = 0;                       // SIM: front-half minus rear-half samples, same period
 int      halvesN = 0;
 simterrain::CycleAverage halvesCycle;         // SIM: the last wave cycle of those
+float    frontSum = 0, rearSum = 0;           // SIM: front- and rear-half slope samples, same period
+int      halfN = 0;
+simterrain::Recovery recovery;                // SIM: the offset protocol
 bool     bendFromHalves = false;              // SIM: the bend in use comes from the halves rule
 uint32_t lastTerrain = 0, simSwitchedMs = 0;
 
@@ -658,7 +676,21 @@ float orderAmp() {
 }
 float orderLag() {
   if (!simActive()) return phaseLagDeg;
-  return fabsf(simMode() == VERTICAL ? simNow()->phiP : simNow()->phiY);
+  return recovery.lagDeg(fabsf(simMode() == VERTICAL ? simNow()->phiP : simNow()->phiY));
+}
+// SIM: the offset protocol's changes (no effect unless it is running). Only going forward: the front
+// and rear half and the head lift are worked out for the head leading, as in the simulation.
+bool  recoveryOn() { return SIM_RECOVERY && simActive() && simMode() == VERTICAL && travelDir > 0; }
+float orderHeadLift() { return recoveryOn() ? recovery.headLiftDeg() : 0.0f; }
+// share of the wave of the first (0), middle (1) and last (2) pitch joint
+float orderAmpScale(int part) { return recoveryOn() ? recovery.ampScale(part, fabsf(simNow()->amP)) : 1.0f; }
+int   orderDir() { return recoveryOn() ? travelDir * recovery.dir() : travelDir; }
+// what the offset protocol is doing, for the dashboard and the data log ("" = nothing)
+const char* recoveryLabel() {
+  static char l[64];
+  if (recoveryOn()) recovery.label(l, sizeof l);
+  else l[0] = 0;
+  return l;
 }
 float orderPitchOffset() { return simActive() ? simNow()->offsetP : 0.0f; }
 float orderSteer() {
@@ -691,13 +723,28 @@ void sampleSlope() {
   if (imuUp(rearImu, up) && simterrain::bodySlopeDeg(jointTypes, jointDeg, numJoints, up, numJoints, travelDir, one)) { sum += one; n++; }
   if (n) { slopeSum += sum / n; slopeN++; }
 
-  // the bend from the two halves of the body: needs both IMUs
-  float upHead[3], upTail[3], bend;
-  if (SIM_BEND_FROM_HALVES && imuUp(frontImu, upHead) && imuUp(rearImu, upTail) &&
-      simterrain::halvesBendDeg(jointTypes, jointDeg, numJoints, upHead, upTail, bend)) {
-    halvesSum += bend;
-    halvesN++;
+  // the two halves of the body (halvesBendDeg, split up): needs both IMUs. Their difference is the
+  // bend; the offset protocol watches each of them for progress.
+  float upHead[3], upTail[3], front, rear;
+  const int mid = numJoints / 2;
+  if (numJoints >= 2 && imuUp(frontImu, upHead) && imuUp(rearImu, upTail) &&
+      simterrain::chainSlopeDeg(jointTypes, jointDeg, numJoints, upHead, 0, 1, 0, mid, front) &&
+      simterrain::chainSlopeDeg(jointTypes, jointDeg, numJoints, upTail, numJoints, 1, mid, numJoints - 1, rear)) {
+    frontSum += front;
+    rearSum += rear;
+    halfN++;
+    if (SIM_BEND_FROM_HALVES) {
+      halvesSum += front - rear;
+      halvesN++;
+    }
   }
+}
+
+// SIM: the nearer IR reading, as auto-steer clamps it (10-80 cm, nothing seen = 80)
+float irNearCm() {
+  float l = isnan(irLeftCm)  ? IR_MAX_CM : constrain(irLeftCm,  IR_MIN_CM, IR_MAX_CM);
+  float r = isnan(irRightCm) ? IR_MAX_CM : constrain(irRightCm, IR_MIN_CM, IR_MAX_CM);
+  return min(l, r);
 }
 
 // SIM: in the maze = following the line and the camera has seen it lately (the line is only there)
@@ -722,27 +769,46 @@ void updateTerrain(float dt) {
   halvesN = 0;
   bendFromHalves = terrainOk && halvesCycle.valid();
   if (bendFromHalves) terrain.bend = halvesCycle.mean();
+  const float frontAvg = halfN ? frontSum / halfN : NAN, rearAvg = halfN ? rearSum / halfN : NAN;
+  frontSum = rearSum = 0;
+  halfN = 0;
 
   int wanted = SIT_FLAT;                                  // also when "Sim gait" is off
   if (simActive()) {
     bool crestValley = SIM_CREST_VALLEY && simTable->gaits[SIT_CREST].valid && simTable->gaits[SIT_VALLEY].valid;
     if (terrainOk) wanted = terrain.choose(simSituation, crestValley);
     if (wanted == SIT_FLAT && SIM_MAZE_WITH_IR && autoSteer) wanted = SIT_MAZE;   // IR: on flat ground
-    if (inMaze()) wanted = SIT_MAZE;                      // the line: in the maze, whatever the slope
+    // the line: in the maze, from flat or downhill (never while climbing, on a hilltop or in a valley:
+    // from there the camera can see the maze's tape over the next hilltop; seen in the simulation)
+    if (inMaze() && (wanted == SIT_FLAT || wanted == SIT_DOWNHILL || wanted == SIT_MAZE)) wanted = SIT_MAZE;
     if (!simTable->gaits[wanted].valid) wanted = SIT_FLAT;
   }
-  if (wanted == simSituation) return;
-  if (simActive() && millis() - simSwitchedMs < SIM_MIN_DWELL_MS) return;   // keep a gait for a while
-  simSituation = wanted;
-  simSwitchedMs = millis();
-  if (simActive())
-    Serial.printf("Sim gait: %s (slope %+.1f, bend %+.1f)\n", SIM_SITUATION_NAMES[simSituation],
-                  terrainOk ? terrain.slope : NAN, terrainOk ? terrain.bend : NAN);
+  const bool keep = simActive() && millis() - simSwitchedMs < SIM_MIN_DWELL_MS;   // keep a gait for a while
+  const bool frozen = recoveryOn() && recovery.frozen();                          // a change on test
+  if (wanted != simSituation && !keep && !frozen) {
+    recovery.stop();
+    simSituation = wanted;
+    simSwitchedMs = millis();
+    if (simActive())
+      Serial.printf("Sim gait: %s (slope %+.1f, bend %+.1f)\n", SIM_SITUATION_NAMES[simSituation],
+                    terrainOk ? terrain.slope : NAN, terrainOk ? terrain.bend : NAN);
+  }
+  // SIM: the offset protocol, after the gait choice
+  if (recoveryOn()) {
+    const int before = recovery.events;
+    recovery.update(millis() / 1000.0f, simSituation, frequencyHz, frontAvg, rearAvg, irNearCm());
+    if (recovery.events != before)
+      Serial.printf("Offset protocol (%s): %s\n", SIM_SITUATION_NAMES[simSituation], recovery.what);
+  } else {
+    recovery.stop();
+  }
 }
 
 // ========================================================== UART link =======
 // Same format as in snake_motor.ino:   $BODY*CS\n   (CS = XOR of BODY, hex)
-//   sensor -> motor:  $S,mode,amp,freq,lag,dir,steer,pitchOffset*CS      (SIM: pitchOffset is new)
+//   sensor -> motor:  $S,mode,amp,freq,lag,dir,steer,pitchOffset,headLift,headAmpScale,midAmpScale,tailAmpScale*CS
+//                     (SIM: pitchOffset and the last four are new: the offset protocol's head lift and the
+//                     wave share of the first, middle and last pitch joint)
 //   motor -> sensor:  $J,activeMode,ramp,steer,servoOk,types,a1,a2,...*CS
 
 bool linkOk() { return everHeardMotor && millis() - lastReportMs < LINK_TIMEOUT_MS; }
@@ -752,9 +818,10 @@ void linkSend(const char* body) {
 }
 
 void sendOrders() {
-  char body[80];
-  snprintf(body, sizeof(body), "S,%d,%.1f,%.2f,%.0f,%d,%.1f,%.1f",                // SIM: from the table if on
-           requestedMode, orderAmp(), frequencyHz, orderLag(), travelDir, orderSteer(), orderPitchOffset());
+  char body[96];
+  snprintf(body, sizeof(body), "S,%d,%.1f,%.2f,%.0f,%d,%.1f,%.1f,%.1f,%.2f,%.2f,%.2f",   // SIM: from the table if on
+           requestedMode, orderAmp(), frequencyHz, orderLag(), orderDir(), orderSteer(), orderPitchOffset(),
+           orderHeadLift(), orderAmpScale(0), orderAmpScale(1), orderAmpScale(2));
   linkSend(body);
 }
 
@@ -1000,13 +1067,13 @@ void sendTelemetry() {
                    "\"amp\":%.0f,\"freq\":%.1f,\"lag\":%.0f,\"steer\":%.1f,\"msteer\":%.0f,"
                    "\"auto\":%d,\"obs\":%d,\"ostop\":%.0f,\"lk\":%d,\"sv\":%d,\"fi\":%d,\"ri\":%d,"
                    "\"lf\":%d,\"cam\":%d,\"cs\":%d,\"cw\":%d,\"fic\":%d,\"ric\":%d,\"cal\":%d,"
-                   "\"sg\":%d,\"sa\":%d,\"sit\":%d,\"sm\":%d,",                           // SIM
+                   "\"sg\":%d,\"sa\":%d,\"sit\":%d,\"sm\":%d,\"rec\":\"%s\",",             // SIM
                    (unsigned long)millis(), requestedMode, lk ? motorMode : 0, lk ? motorRamp : 0.0f,
                    travelDir, orderAmp(), frequencyHz, orderLag(), motorSteer, manualSteerDeg,
                    autoSteer, obstacleStop, OBSTACLE_STOP_CM, lk, lk && motorServoOk,
                    frontImu.ok, rearImu.ok, lineFollow, co, co && camSeen, camViaWire,
                    frontImu.calibrated, rearImu.calibrated, calRunning,
-                   simGait, simActive(), simSituation, simMode());
+                   simGait, simActive(), simSituation, simMode(), recoveryLabel());
   n = putNum(buf, n, S, "slp",  terrainOk ? terrain.slope : NAN, 1);      // SIM
   n = putNum(buf, n, S, "bnd",  terrainOk ? terrain.bend  : NAN, 1);
   n = putNum(buf, n, S, "poff", orderPitchOffset(), 0);
@@ -1234,7 +1301,7 @@ function render(){
   $('auto').checked=!!d.auto; $('line').checked=!!d.lf; $('obs').checked=!!d.obs;
   $('sim').checked=!!d.sg;
   $('simst').textContent='Sim gait '+(!d.sg?'off':(d.sa?'ON: '+['flat','uphill','downhill','crest','valley','maze'][d.sit]+
-      (d.poff?' (pitch offset '+d.poff+'°)':''):'on - works in '+['','caterpillar','serpentine'][d.sm]+' mode'))+
+      (d.poff?' (pitch offset '+d.poff+'°)':'')+(d.rec?' - STUCK, '+d.rec:''):'on - works in '+['','caterpillar','serpentine'][d.sm]+' mode'))+
     ' | slope '+(d.slp===null?'n/a (needs motor link + calibrated IMU)':d.slp.toFixed(1)+'° | bend '+d.bnd.toFixed(1)+'°');
   $('dir').textContent=d.dir>0?'forward':'backward';
   $('msg').textContent=d.lk?d.msg:'Motor board not answering - check the UART wires and that it is powered';
@@ -1245,7 +1312,7 @@ function render(){
   drawShape(d); drawChart();
 }
 // ---- Data log: rows are collected here on the phone, saved as CSV on stop ----
-// The columns up to follow_line are the team's original log; amp_deg .. sim_pitch_offset_deg are new
+// The columns up to follow_line are the team's original log; amp_deg .. recovery are new
 // (SIM: the gait in use and the Sim-gait choice, to compare real runs with the simulation).
 const MODES=['stop','caterpillar','serpentine','sidewind'];
 const SITS=['flat','uphill','downhill','crest','valley','maze'];
@@ -1284,7 +1351,8 @@ function logRow(d){
       ...log.cols.split('').map((c,i)=>'J'+(i+1)+(c=='P'?'_pitch':'_yaw')),
       'steer_deg','front_pitch','front_roll','rear_pitch','rear_roll',
       'ir_left_cm','ir_right_cm','line_seen','line_pos','line_steer_deg','follow_line',
-      'amp_deg','freq_hz','lag_deg','auto_steer_ir','sim_gait','sim_slope_deg','sim_bend_deg','sim_pitch_offset_deg'].join(','));
+      'amp_deg','freq_hz','lag_deg','auto_steer_ir','sim_gait','sim_slope_deg','sim_bend_deg','sim_pitch_offset_deg',
+      'recovery'].join(','));
   }
   if(log.prevT!==null && d.t-log.prevT>250) log.gaps++;   // >5 messages missing
   log.prevT=d.t;
@@ -1293,7 +1361,8 @@ function logRow(d){
     num(d.fp,1), num(d.fr,1), num(d.rp,1), num(d.rr,1), num(d.irl,1), num(d.irr,1),
     d.cam?(d.cs?1:0):'', num(d.cpos,2), num(d.lsd,1), d.lf?1:0,
     num(d.amp,0), num(d.freq,1), num(d.lag,0), d.auto?1:0,
-    d.sa?SITS[d.sit]:'off', num(d.slp,1), num(d.bnd,1), num(d.poff,0)].join(','));
+    d.sa?SITS[d.sit]:'off', num(d.slp,1), num(d.bnd,1), num(d.poff,0),
+    d.rec||''].join(','));
   const n=log.rows.length-1;
   if(n%10===0) $('logst').textContent='Recording: '+((d.t-log.t0)/1000).toFixed(0)+' s, '+n+' rows'+
     (log.gaps?', '+log.gaps+' gaps (connection dropped)':'');

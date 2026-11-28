@@ -3,6 +3,7 @@
 // joint angles. Plain C++ with no Arduino calls, so firmware/test can check it on a PC.
 #pragma once
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "sim_gaits.h"
@@ -191,6 +192,253 @@ struct Terrain {
 
  private:
   float slow_ = 0.0f;
+};
+
+// The offset protocol: an adaptive search over the gait of each module (snakeapp/recovery.py, the same
+// numbers, changes and order; compare_with_sim.py checks it step by step).
+//   Stuck: in a crest or valley gait, the front-half slope, the rear-half slope and the IR distance
+//   (each averaged over one wave cycle) have not changed for STUCK_CYCLES cycles.
+//   Then it tries one change after the other (VALLEY / CREST below), each for TRY_CYCLES cycles, while
+//   the gait choice waits (frozen()). A change after which the shape moved enough is kept while it keeps
+//   working, and remembered for that terrain (tried first next time). When the whole list has been tried,
+//   the next round makes every change ESCALATE times bigger (up to MAX_ROUNDS), not the same again.
+//   A new gait ends the search (stop()); what worked stays remembered.
+// Call update() every 0.25 s after the gait choice, with the slopes of the front and rear half of the body
+// (degrees, averaged since the last call) and the nearer IR reading (cm, NAN if none). Read the actions with
+// lagDeg(), headLiftDeg(), ampScale(), dir() and frozen().
+namespace rec {
+const float CHECK_S       = 0.25f;   // s between calls
+const int   STUCK_CYCLES  = 6;       // wave cycles between the two shapes compared
+const float FRONT_DEG     = 2.0f;    // change in the front half's slope that counts as progress
+const float REAR_DEG      = 2.0f;
+const float IR_CM         = 3.0f;
+const float IR_SEES_CM    = 75.0f;   // nearer = the IR sees something
+const int   TRY_CYCLES    = 4;       // wave cycles each change is tried for
+const int   BACK_CYCLES   = 2;       // wave cycles of backing off
+const float ESCALATE      = 1.5f;    // each new round makes every change this much bigger
+const int   MAX_ROUNDS    = 3;
+const float MAX_JOINT_DEG = 50.0f;   // no pitch joint's amplitude + bend beyond this (bigger tips the snake)
+const float MIN_LAG_DEG   = 30.0f;
+const float MAX_LAG_DEG   = 170.0f;
+const int   MAX = 320;               // samples kept: (STUCK_CYCLES + 1) cycles at 0.18 Hz and up
+
+// One change of the gait. front/middle/rear: share of the wave of the first, the middle and the last
+// pitch joint (1 = as the gait). lift: extra bend of the first pitch joint, deg (+ lifts the head).
+// lag: the phase lag instead of the gait's, deg (0 = the gait's). back: run the wave backwards for
+// BACK_CYCLES, then go on with the next change.
+struct Change {
+  const char* name;
+  float front, middle, rear, lift, lag;
+  bool back;
+};
+const Change VALLEY[] = {
+  {"head lift",                   0.5f, 1.0f, 1.0f, 20.0f,  0.0f, false},
+  {"lag 70",                      1.0f, 1.0f, 1.0f,  0.0f, 70.0f, false},
+  {"push from the rear",          0.8f, 1.0f, 1.3f,  0.0f,  0.0f, false},
+  {"head lift + lag 70",          0.5f, 1.0f, 1.0f, 20.0f, 70.0f, false},
+  {"bigger middle",               1.0f, 1.3f, 1.0f,  0.0f,  0.0f, false},
+  {"back off",                    1.0f, 1.0f, 1.0f,  0.0f,  0.0f, true},
+  {"push from the rear + lag 70", 0.8f, 1.0f, 1.3f,  0.0f, 70.0f, false},
+};
+const Change CREST[] = {
+  {"lag 90",                      1.0f, 1.0f, 1.0f,  0.0f, 90.0f, false},
+  {"push from the rear",          0.8f, 1.0f, 1.3f,  0.0f,  0.0f, false},
+  {"smaller middle",              1.0f, 0.7f, 1.0f,  0.0f,  0.0f, false},
+  {"reach down in front",         1.3f, 1.0f, 1.0f,  0.0f,  0.0f, false},
+  {"back off",                    1.0f, 1.0f, 1.0f,  0.0f,  0.0f, true},
+  {"push from the rear + lag 90", 0.8f, 1.0f, 1.3f,  0.0f, 90.0f, false},
+};
+const int VALLEY_N = sizeof(VALLEY) / sizeof(VALLEY[0]);
+const int CREST_N = sizeof(CREST) / sizeof(CREST[0]);
+
+// value moved `factor` times as far from `neutral`
+inline float grow(float value, float neutral, float factor) { return neutral + (value - neutral) * factor; }
+}  // namespace rec
+
+struct Recovery {
+  enum State { NONE = 0, TRYING, KEEPING };   // KEEPING = a change that works
+  State state = NONE;
+  int situation = -1;
+  int events = 0;            // counts what happened (stuck, trying, works, ...), for the serial log
+  char what[96] = "";        // what happened in the last update() that changed `events`
+
+  Recovery() {
+    for (int i = 0; i < SIT_COUNT; ++i) learned_[i] = -1;
+  }
+
+  void update(float nowS, int sit, float waveHz, float frontDeg, float rearDeg, float irCm) {
+    hz_ = waveHz > 0.01f ? waveHz : 0.01f;
+    noted_ = false;
+    if (sit != situation) { situation = sit; n_ = 0; }
+    if (isnan(frontDeg) || isnan(rearDeg)) return;
+    const float ir = (!isnan(irCm) && irCm < rec::IR_SEES_CM) ? irCm : NAN;
+    push(frontDeg, rearDeg, ir);
+    const int k = cycleK();
+    while (n_ > (rec::STUCK_CYCLES + 1) * k) n_--;   // keep the newest (the ring overwrites the oldest)
+
+    if (state == NONE) {
+      if (changeCount() > 0 && n_ >= (rec::STUCK_CYCLES + 1) * k) {
+        float now[3], then[3];
+        if (cycleMean(0, now) && cycleMean(rec::STUCK_CYCLES * k, then) && !moved(now, then)) {
+          note("stuck");
+          round_ = 0;
+          tried_ = 0;
+          const int learned = (sit >= 0 && sit < SIT_COUNT) ? learned_[sit] : -1;
+          tryChange(nowS, learned >= 0 ? learned : 0);
+        }
+      }
+      return;
+    }
+    const rec::Change& c = change();
+    const float cycles = (float)(c.back ? rec::BACK_CYCLES : rec::TRY_CYCLES);
+    const float elapsed = (nowS - stepS_) * hz_;   // wave cycles
+    if (!c.back && !haveBase_ && elapsed >= 1.0f) haveBase_ = cycleMean(0, base_);   // its own effect settled
+    if (elapsed < cycles) return;
+    float now[3];
+    if (!c.back && haveBase_ && (!cycleMean(0, now) || moved(now, base_))) {
+      if (state == TRYING) {
+        note("works: ");
+        appendName();
+        learned_[situation] = candidate_;
+      }
+      state = KEEPING;                 // keep it while it works, check again
+      stepS_ = nowS;
+      haveBase_ = false;
+      return;
+    }
+    if (state == KEEPING) note("stopped working");
+    next(nowS);
+  }
+
+  // End the search (the gait is about to change, or it is switched off). What worked stays remembered.
+  void stop() {
+    state = NONE;
+    haveBase_ = false;
+    n_ = 0;
+  }
+
+  // the actions (normal values when not searching)
+  bool active() const { return state != NONE; }
+  int dir() const { return active() && change().back ? -1 : 1; }
+  // while a change is on test the gait choice waits: a head lift tilts the head IMU and backing off reads
+  // the slope backwards, so the change would switch the gait by itself
+  bool frozen() const { return state == TRYING; }
+  // the phase lag to send; normal = the gait's |lag|
+  float lagDeg(float normal) const {
+    if (!active() || change().back || change().lag <= 0.0f) return normal;
+    const float lag = rec::grow(change().lag, normal, factor_);
+    return lag < rec::MIN_LAG_DEG ? rec::MIN_LAG_DEG : (lag > rec::MAX_LAG_DEG ? rec::MAX_LAG_DEG : lag);
+  }
+  // extra bend of the first pitch joint, deg (+ lifts the head)
+  float headLiftDeg() const {
+    if (!active() || change().back) return 0.0f;
+    return change().lift * factor_;
+  }
+  // share of the wave of the first (part 0), middle (1) or last (2) pitch joint. baseAmpDeg = the gait's
+  // amplitude: no joint gets more than MAX_JOINT_DEG of amplitude + bend.
+  float ampScale(int part, float baseAmpDeg) const {
+    if (!active() || change().back) return 1.0f;
+    const rec::Change& c = change();
+    float s = rec::grow(part == 0 ? c.front : (part == 1 ? c.middle : c.rear), 1.0f, factor_);
+    if (s < 0.0f) s = 0.0f;
+    const float room = rec::MAX_JOINT_DEG - (part == 0 ? fabsf(headLiftDeg()) : 0.0f);
+    const float base = fabsf(baseAmpDeg);
+    if (base > 0.0f && base * s > room) s = room / base > 0.0f ? room / base : 0.0f;
+    return s;
+  }
+
+  int candidate() const { return candidate_; }
+  int round() const { return round_; }
+  // "trying head lift", "keeping lag 70 (x1.5)", or "" when not searching
+  void label(char* out, int size) const {
+    if (!active()) {
+      if (size > 0) out[0] = 0;
+      return;
+    }
+    char x[16] = "";
+    if (round_ > 0) snprintf(x, sizeof x, " (x%.2g)", factor_);
+    snprintf(out, size, "%s %s%s", state == TRYING ? "trying" : "keeping", change().name, x);
+  }
+
+ private:
+  float f_[rec::MAX], r_[rec::MAX], i_[rec::MAX];
+  int head_ = 0, n_ = 0;
+  int candidate_ = 0, round_ = 0, tried_ = 0;
+  int learned_[SIT_COUNT];   // terrain -> the change that worked last time (-1 = none yet)
+  float hz_ = 0.5f, stepS_ = 0.0f, factor_ = 1.0f, base_[3];
+  bool haveBase_ = false, noted_ = false;
+
+  const rec::Change* changes() const { return situation == SIT_VALLEY ? rec::VALLEY : rec::CREST; }
+  int changeCount() const {
+    return situation == SIT_VALLEY ? rec::VALLEY_N : (situation == SIT_CREST ? rec::CREST_N : 0);
+  }
+  const rec::Change& change() const { return changes()[candidate_]; }
+
+  // the next change in the list; a new, bigger round after the last one
+  void next(float nowS) {
+    const int count = changeCount();
+    if (++tried_ >= count) {
+      tried_ = 0;
+      round_ = round_ + 1 < rec::MAX_ROUNDS ? round_ + 1 : rec::MAX_ROUNDS - 1;
+      note("bigger changes");
+    }
+    tryChange(nowS, (candidate_ + 1) % count);
+  }
+  void tryChange(float nowS, int index) {
+    candidate_ = index;
+    state = TRYING;
+    stepS_ = nowS;
+    haveBase_ = false;
+    factor_ = powf(rec::ESCALATE, (float)round_);
+    char l[64];
+    label(l, sizeof l);
+    note(l);
+  }
+  void note(const char* text) {
+    const size_t used = noted_ ? strlen(what) : 0;
+    snprintf(what + used, sizeof(what) - used, "%s%s", noted_ ? ", " : "", text);
+    noted_ = true;
+    events++;
+  }
+  void appendName() {
+    char l[64];
+    label(l, sizeof l);
+    const char* name = strchr(l, ' ');   // without "trying "
+    const size_t used = strlen(what);
+    snprintf(what + used, sizeof(what) - used, "%s", name ? name + 1 : l);
+  }
+
+  int cycleK() const {
+    int k = (int)(1.0f / (hz_ * rec::CHECK_S) + 0.5f);
+    if (k < 1) k = 1;
+    if ((rec::STUCK_CYCLES + 1) * k > rec::MAX) k = rec::MAX / (rec::STUCK_CYCLES + 1);
+    return k;
+  }
+  void push(float f, float r, float i) {
+    f_[head_] = f; r_[head_] = r; i_[head_] = i;
+    head_ = (head_ + 1) % rec::MAX;
+    if (n_ < rec::MAX) n_++;
+  }
+  // mean (front, rear, ir) over one wave cycle that ended `back` samples ago; ir NAN unless seen
+  // most of that cycle
+  bool cycleMean(int back, float out[3]) const {
+    const int k = cycleK();
+    if (n_ < back + k) return false;
+    float f = 0, r = 0, i = 0;
+    int seen = 0;
+    for (int j = 0; j < k; j++) {
+      const int idx = ((head_ - 1 - back - j) % rec::MAX + rec::MAX) % rec::MAX;
+      f += f_[idx]; r += r_[idx];
+      if (!isnan(i_[idx])) { i += i_[idx]; seen++; }
+    }
+    out[0] = f / k; out[1] = r / k; out[2] = (seen * 2 > k) ? i / seen : NAN;
+    return true;
+  }
+  static bool moved(const float now[3], const float then[3]) {
+    if (fabsf(now[0] - then[0]) >= rec::FRONT_DEG || fabsf(now[1] - then[1]) >= rec::REAR_DEG) return true;
+    if (!isnan(now[2]) && !isnan(then[2]) && fabsf(now[2] - then[2]) >= rec::IR_CM) return true;
+    return false;
+  }
 };
 
 // gaits_for(): the table for a joint layout such as "PYPYP", else the closest one
