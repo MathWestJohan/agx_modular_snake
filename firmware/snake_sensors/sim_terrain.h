@@ -208,7 +208,7 @@ struct Terrain {
 // lagDeg(), headLiftDeg(), ampScale(), dir() and frozen().
 namespace rec {
 const float CHECK_S       = 0.25f;   // s between calls
-const int   STUCK_CYCLES  = 6;       // wave cycles between the two shapes compared
+const int   STUCK_CYCLES  = 3;       // wave cycles between the two shapes compared (about 7 s at 0.45 Hz)
 const float FRONT_DEG     = 2.0f;    // change in the front half's slope that counts as progress
 const float REAR_DEG      = 2.0f;
 const float IR_CM         = 3.0f;
@@ -439,6 +439,92 @@ struct Recovery {
     if (!isnan(now[2]) && !isnan(then[2]) && fabsf(now[2] - then[2]) >= rec::IR_CM) return true;
     return false;
   }
+};
+
+// IR auto-steer that ignores the wave (2026-11-28; snakeapp/head_sensors.py IrCycleSteer, the same).
+// The IR sensors sit on the head, and the head nods with the caterpillar wave (about +-18 deg): head down,
+// the beams hit the floor ~25 cm ahead; level, they see the walls; head up, they look over the walls. So
+// each reading jumps every wave cycle, the left/right difference jumps with it and the steering twitched
+// from side to side (seen in the simulation, 0.2-0.3 s swings of 5-10 deg). This keeps only the readings
+// taken while the head is within LEVEL_DEG of its own average pitch over the last wave cycle (the head
+// IMU; relative to the average, so it works on a ramp and with an IMU offset), and steers by their mean
+// over the last wave cycle. No level reading in the last cycle: the last value is held.
+// Call add() at every IR reading; steer with AUTO_KP * diffCm().
+namespace irsteer {
+const float LEVEL_DEG = 6.0f;   // the beams (about 7 cm up) reach the walls ~50 cm away: they hit the floor
+                                // below about -8 deg and pass over the 20 cm walls above about +15 deg
+const int   MAX = 256;          // readings kept: 10 s at 25 Hz, one wave cycle down to 0.1 Hz
+}
+
+struct IrCycleSteer {
+  // diffCm: right minus left, as auto-steer clamps them (cm); headPitchDeg: the head IMU's pitch (NAN if none)
+  void add(float nowS, float waveHz, float diffCm, float headPitchDeg) {
+    t_[head_] = nowS; d_[head_] = diffCm; p_[head_] = headPitchDeg;
+    head_ = (head_ + 1) % irsteer::MAX;
+    if (n_ < irsteer::MAX) n_++;
+    const float window = 1.0f / (waveHz > 0.1f ? waveHz : 0.1f);
+    float pitchSum = 0.0f;
+    int pitchN = 0, m = 0;
+    for (; m < n_; ++m) {                                  // the last wave cycle, newest first
+      const int i = idx(m);
+      if (nowS - t_[i] >= window) break;
+      if (!isnan(p_[i])) { pitchSum += p_[i]; pitchN++; }
+    }
+    const float mean = pitchN ? pitchSum / pitchN : NAN;
+    float sum = 0.0f;
+    int n = 0;
+    for (int j = 0; j < m; ++j) {
+      const int i = idx(j);
+      if (isnan(mean) || isnan(p_[i]) || fabsf(p_[i] - mean) <= irsteer::LEVEL_DEG) { sum += d_[i]; n++; }
+    }
+    if (n) { diff_ = sum / n; valid_ = true; }             // else: hold the last
+    level_ = isnan(mean) || isnan(headPitchDeg) || fabsf(headPitchDeg - mean) <= irsteer::LEVEL_DEG;
+  }
+  bool valid() const { return valid_; }
+  float diffCm() const { return valid_ ? diff_ : 0.0f; }   // right minus left, cm
+  bool level() const { return level_; }                    // the newest reading was used
+  void reset() { n_ = 0; valid_ = false; diff_ = 0.0f; level_ = true; }
+
+ private:
+  float t_[irsteer::MAX], d_[irsteer::MAX], p_[irsteer::MAX];
+  int head_ = 0, n_ = 0;
+  float diff_ = 0.0f;
+  bool valid_ = false, level_ = true;
+  int idx(int back) const { return ((head_ - 1 - back) % irsteer::MAX + irsteer::MAX) % irsteer::MAX; }
+};
+
+// The Sharp sensor's fold-back, for the IR steering (2026-11-28; head_sensors.py IrFoldBack, the same).
+// Closer than about 6.5 cm its reading rises again: touching a wall it reads 60-250 cm or nothing, and
+// the steering turned INTO that wall ("the right side is open"). A reading cannot tell, but the history
+// can: a sensor that read under NEAR_CM a moment ago and now suddenly reads far (over FAR_CM, or
+// nothing) is taken to be very close (CLOSE_CM) until a believable reading (under EXIT_CM) comes back.
+// "A moment ago": the lowest recent reading, allowed to rise RISE_CMPS per second.
+namespace irfold {
+const float NEAR_CM   = 20.0f;
+const float FAR_CM    = 40.0f;
+const float EXIT_CM   = 30.0f;
+const float RISE_CMPS = 5.0f;
+const float CLOSE_CM  = 10.0f;   // IR_MIN_CM: the closest the steering uses
+}
+
+struct IrFoldBack {
+  // rawCm: one sensor's reading (NAN = nothing seen); dtS: time since the last reading
+  float cm(float rawCm, float dtS) {
+    const float far = isnan(rawCm) ? 1e9f : rawCm;
+    if (latched_) {
+      if (!isnan(rawCm) && rawCm < irfold::EXIT_CM) latched_ = false;
+    } else if (recentMin_ < irfold::NEAR_CM && far > irfold::FAR_CM) {
+      latched_ = true;
+    }
+    const float risen = recentMin_ + irfold::RISE_CMPS * dtS;
+    recentMin_ = far < risen ? far : risen;
+    return latched_ ? irfold::CLOSE_CM : rawCm;
+  }
+  bool latched() const { return latched_; }
+
+ private:
+  float recentMin_ = 1e9f;
+  bool latched_ = false;
 };
 
 // gaits_for(): the table for a joint layout such as "PYPYP", else the closest one

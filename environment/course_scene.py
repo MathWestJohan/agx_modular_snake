@@ -10,14 +10,16 @@ import agxSDK
 import agxCollide
 import agxRender
 
+import snakeapp
 from snakeapp import add, add_event_listener, create_visual, init_camera, sim, register_additional_scenes
 from snakeapp.snake_module import Snake
 from snakeapp.gait_controller import GaitController, SLITHER_AMPLITUDE
+from snakeapp.head_sensors import CourseGeometry, HeadSensors, RobotSteering, MOTOR_MAX_STEER_DEG
 from snakeapp.run_logger import RunLogger
 
 # One snake per entry, each in its own lane. 'PYPYP+slither' is a PYPYP that also weaves from side
 # to side while it crawls (gait_controller.set_slither); it works for PPYPP too.
-CONFIGS = ['PPYPP', 'PYPYP', 'YYPYY']
+CONFIGS = ['PYPYP']
 SLITHER = SLITHER_AMPLITUDE   # rad, amplitude of the yaw joints of the '+slither' snakes
 # The slither wave swings the line tail -> head that the steering measures the heading from. Without
 # smoothing the steering chases that swing to full lock, and full lock on top of both waves rolled the
@@ -53,12 +55,36 @@ LOG_DIR = None
 # contacts), or 'robot' the way the robot's sensor ESP32 does it, from its two accelerometers and the
 # commanded joint angles (snakeapp/robot_sensing.py). With 'robot' the maze gait comes on, as on the
 # robot, when the camera sees the tape line, which only runs through the maze.
-SENSING = 'sim'
+SENSING = 'robot'
 # How far ahead of the head (m, along the course) the camera sees the tape line, so how early the
 # robot switches to the maze gait. Not measured; 0.15 m is an assumption. With 0 (the head itself at
 # the maze), PYPYP as bare plastic was still in its big flat-ground wave while the steering turned it
 # toward the first maze leg, and rolled over at the maze entrance.
+# (Only with STEERING = 'path'; with 'line' the simulated camera, snakeapp/head_sensors.py, sees it.)
 CAMERA_VIEW_AHEAD = 0.15
+
+# How the snakes steer (snakeapp/head_sensors.py):
+#   'path'  an ideal path follower: steers at a point LOOKAHEAD ahead on the course's centre line. It
+#           knows where the snake is, which the robot does not; used for every result before 2026-11-27.
+#   'ir'    as the robot with "Auto-steer (IR)" on: its two Sharp IR sensors (simulated) steer it away
+#           from the nearer wall (AUTO_KP deg per cm), and on flat ground it uses the maze gait
+#           (firmware SIM_MAZE_WITH_IR). Switched on at the maze entrance, as the team did ("auto-steer
+#           is only switched on for the maze"); before that the snake goes straight. On from the start
+#           the IR sees the first ramp as a wall: the simulated snake turned away from the hill and
+#           crawled off across the floor (2026-11-27).
+#   'line'  as the robot with "Follow line" on: its camera (simulated) follows the tape line, which
+#           runs through the maze only; it goes straight where it sees no line, and the line seen in
+#           the last 5 s switches on the maze gait (firmware SIM_MAZE_WITH_LINE).
+# 'ir' and 'line' need SENSING = 'robot' for the gait choice to work as on the robot.
+STEERING = 'ir'
+# The offset protocol (snakeapp/recovery.py): stuck in a crest or valley gait -> head lift, stronger
+# gait, back off. Needs SENSING = 'robot'.
+RECOVERY = True
+# What the head sensors can see: every box of the course (add_box fills it) and the tape line on the
+# floor (the maze's centre line, add_zigzag_maze).
+COURSE_BOXES = []
+TAPE_LINES = []
+COURSE = CourseGeometry(COURSE_BOXES, TAPE_LINES)
 
 
 def base_config(name):
@@ -150,7 +176,7 @@ def round_crests(points, radius, step_deg=4.0):
 # is 5-10 cm, so the middle (headless_course.py --crest-radius changes it).
 CREST_RADIUS = 0.075
 # Slope of the 'measured' course's ramps, deg: the middle of the 20-30 deg the measurements give.
-RAMP_ANGLE = 25.0
+RAMP_ANGLE = 22.0
 RAMP_ANGLE_RANGE = (20.0, 30.0)
 
 
@@ -222,6 +248,7 @@ def add_box(half, position, rotation, material, color):
     geometry.setMaterial(material)
     create_visual(geometry, color)
     add(geometry)
+    COURSE_BOXES.append((geometry, tuple(half)))   # for the IR sensors and the camera
     return geometry
 
 
@@ -283,6 +310,14 @@ def add_zigzag_maze(material, start_x, y=0.0):
                     ((x0 + x1) / 2, (y0 + y1) / 2, PLATE_HEIGHT / 2),
                     agx.EulerAngles(0, 0, math.atan2(y1 - y0, x1 - x0)), material,
                     agxRender.Color(0.9, 0.8, 0.55, 1.0))
+    TAPE_LINES.append(list(centre))   # the tape line the camera follows runs along the centre line
+    for (x0, y0), (x1, y1) in zip(centre[:-1], centre[1:]):   # draw it (no collisions, not a box to see)
+        tape = agxCollide.Geometry(agxCollide.Box(math.hypot(x1 - x0, y1 - y0) / 2 + 0.0125, 0.0125, 0.0005))
+        tape.setPosition(agx.Vec3((x0 + x1) / 2, (y0 + y1) / 2, 0.0005))
+        tape.setRotation(agx.EulerAngles(0, 0, math.atan2(y1 - y0, x1 - x0)))
+        tape.setEnableCollisions(False)
+        create_visual(tape, agxRender.Color(0.1, 0.35, 0.9, 1.0))
+        add(tape)
     return centre
 
 
@@ -333,6 +368,12 @@ class CourseRunner(agxSDK.StepEventListener):
         self._steer = 0.0        # smoothed steering of a slithering snake, rad
         self._last_time = None
         self._slithered_at = -math.inf   # last time the snake was slithering
+        sensors = controller.head_sensors
+        self.robot_steering = RobotSteering(sensors, STEERING) if STEERING != 'path' and sensors else None
+        # IR auto-steer is ticked at the maze entrance (from the start in the maze scene, which starts
+        # in the maze gait; never on the hills alone)
+        self.ir_on = self.robot_steering is not None and STEERING == 'ir' and controller.situation == 'maze'
+        controller.ir_auto_steer = self.ir_on
 
     def carrot(self, px, py):
         """Pure pursuit: the point LOOKAHEAD ahead of the head's projection on the waypoint path.
@@ -367,18 +408,37 @@ class CourseRunner(agxSDK.StepEventListener):
 
     def pre(self, time):
         head = self.robot.modules[0].cradle.getPosition()
+        sensors = self.controller.head_sensors
+        if sensors is not None:
+            # the head IMU's pitch as the firmware has it (IR steering keeps only level readings)
+            rs = self.controller.robot_sensing
+            pitch = rs.imus[0][0].pitch if rs is not None else None
+            sensors.update(time, pitch, self.controller.hz)
 
         if self.maze_start_x is not None:
             if self.controller.sensing == 'robot':
-                # the robot picks the maze gait itself once its camera sees the tape line, which starts
-                # at the maze entrance; the camera looks CAMERA_VIEW_AHEAD ahead of the head
-                if head.x() > self.maze_start_x - CAMERA_VIEW_AHEAD:
-                    self.controller.line_seen = True
+                if STEERING == 'line':     # the camera has seen the tape line lately (inMaze())
+                    self.controller.line_seen = sensors.camera.in_maze(time)
+                elif STEERING == 'path':
+                    # the robot picks the maze gait itself once its camera sees the tape line, which starts
+                    # at the maze entrance; the camera looks CAMERA_VIEW_AHEAD ahead of the head
+                    if head.x() > self.maze_start_x - CAMERA_VIEW_AHEAD:
+                        self.controller.line_seen = True
+                elif STEERING == 'ir' and not self.ir_on and head.x() > self.maze_start_x - CAMERA_VIEW_AHEAD:
+                    # the operator ticks "Auto-steer (IR)" at the maze entrance; on flat ground with
+                    # auto-steer on the robot then uses the maze gait (GaitController.pre)
+                    self.ir_on = True
+                    self.controller.ir_auto_steer = True
             elif head.x() > self.maze_start_x and self.controller.situation != 'maze':
                 self.controller.auto_slope = False
                 self.controller.set_situation('maze')
 
-        if self.waypoints:
+        if self.robot_steering is not None:   # the robot's own steering: IR or the camera line
+            dt = time - self._last_time if self._last_time is not None else 0.0
+            deg = self.robot_steering.update(dt, self.controller.situation, self.controller.direction,
+                                             on=STEERING != 'ir' or self.ir_on)
+            self.controller.steer(math.radians(deg), limit=math.radians(MOTOR_MAX_STEER_DEG))
+        elif self.waypoints:
             target = self.carrot(head.x(), head.y())
             if target is None:   # past the last waypoint: go straight on
                 self.controller.steer(0.0)
@@ -396,9 +456,17 @@ class CourseRunner(agxSDK.StepEventListener):
 
         if time >= self.next_print:
             self.next_print = time + 2.0
-            print('t={:5.1f} s  {:13s} head x={:5.2f} y={:+5.2f} z={:4.2f} m  slope={:+3.0f} bend={:+3.0f} deg  gait={}'.format(
+            extra = ''
+            if sensors is not None:
+                extra = '  IR L={:4.0f} R={:4.0f} cm  line={}{:+.2f}  steer={:+3.0f}'.format(
+                    sensors.left.cm, sensors.right.cm, 'seen ' if sensors.camera.seen else 'none ',
+                    sensors.camera.steer, math.degrees(self.controller.steering))
+            recovery = self.controller.recovery
+            if recovery is not None and recovery.state is not None:
+                extra += '  RECOVERY: ' + recovery.label
+            print('t={:5.1f} s  {:13s} head x={:5.2f} y={:+5.2f} z={:4.2f} m  slope={:+3.0f} bend={:+3.0f} deg  gait={}{}'.format(
                 time, self.name, head.x(), head.y(), head.z(), math.degrees(self.controller.slope),
-                math.degrees(self.controller.bend), self.controller.situation))
+                math.degrees(self.controller.bend), self.controller.situation, extra))
 
 
 def add_snake(name, front_x, y, situation, auto_slope, floor, track, plates):
@@ -417,6 +485,10 @@ def add_snake(name, front_x, y, situation, auto_slope, floor, track, plates):
     set_friction(robot, plates, FRICTION_PLATES)
 
     controller = GaitController(robot, situation=situation, auto_slope=auto_slope, sensing=SENSING)
+    if STEERING != 'path' or RECOVERY:   # the robot's IR sensors and camera (calibrated here: straight, level)
+        controller.head_sensors = HeadSensors(robot, COURSE)
+    if RECOVERY:
+        controller.enable_recovery()
     if REVERSE:
         controller.reverse()
     if name.endswith('+slither'):
@@ -479,7 +551,90 @@ def build_course(hills, maze, layout=None):
 
     length = (points[-1][0] if hills else 0.0) + (MAZE_GAP + MAZE_SEGMENTS * MAZE_SEGMENT_LENGTH if maze else 0.5)
     init_camera(eye=agx.Vec3(length / 2, -length - 1.5, length * 0.6 + 1.0), center=agx.Vec3(length / 2, 0, 0))
+    if HUD and not snakeapp.HEADLESS:
+        add_event_listener(Hud(runners))
     return runners
+
+
+
+# Text in the viewer's window, updated live: each snake's gait, what it senses, and what the offset
+# protocol is doing, plus a log of the last detections. False: no text (record_clip.py writes its own).
+HUD = True
+HUD_LOG_LINES = 8
+
+
+class Hud(agxSDK.StepEventListener):
+    """The viewer's heads-up display: per snake one status line and one sensor line, then a log of the
+    last detections (stuck, the change tried, what worked, gait changes)."""
+
+    WHITE = agxRender.Color(1.0, 1.0, 1.0, 1.0)
+    GREY = agxRender.Color(1.0, 0.95, 0.55, 1.0)   # sensor lines and the log: light yellow, readable on the floor
+    ALERT = agxRender.Color(1.0, 0.55, 0.1, 1.0)
+    GOOD = agxRender.Color(0.3, 0.9, 0.3, 1.0)
+
+    def __init__(self, runners):
+        super().__init__(agxSDK.StepEventListener.POST_STEP)
+        self.runners = runners
+        self.next = 0.0
+        self.log = []                       # (time, snake, text)
+        self.seen_events = [0] * len(runners)
+        self.last_gait = [None] * len(runners)
+        import agxIO   # the HUD font is in the AGX data folder
+        agxIO.Environment.instance().getFilePath(agxIO.Environment.RESOURCE_PATH).addFilePath(
+            os.path.join(os.environ.get('AGX_DIR', ''), 'data'))
+
+    def _collect(self, time):
+        for k, r in enumerate(self.runners):
+            c = r.controller
+            if c.situation != self.last_gait[k]:
+                if self.last_gait[k] is not None:
+                    self.log.append((time, r.name, 'gait: {} -> {}'.format(self.last_gait[k], c.situation)))
+                self.last_gait[k] = c.situation
+            events = c.recovery.events if c.recovery is not None else []
+            for t, situation, what in events[self.seen_events[k]:]:
+                self.log.append((t, r.name, '{}: {}'.format(situation, what)))
+            self.seen_events[k] = len(events)
+        self.log = self.log[-HUD_LOG_LINES:]
+
+    def post(self, time):
+        if time < self.next:
+            return
+        self.next = time + 0.2
+        self._collect(time)
+        decorator = snakeapp.app().getSceneDecorator()
+        row = 0
+        decorator.setText(row, 't = {:6.1f} s   sensing: {}   steering: {}   offset protocol: {}'.format(
+            time, SENSING, STEERING, 'on' if RECOVERY else 'off'), self.WHITE)
+        row += 1
+        for r in self.runners:
+            c = r.controller
+            head = r.robot.modules[0].cradle.getPosition()
+            recovery = c.recovery.label if c.recovery is not None else ''
+            decorator.setText(row, '{}  gait {} (wants {})  slope {:+.0f}  bend {:+.0f}  steer {:+.0f}  x {:.2f} y {:+.2f}'.format(
+                r.name, str(c.situation), str(c.wanted), math.degrees(c.slope), math.degrees(c.bend),
+                math.degrees(c.steering), head.x(), head.y()), self.WHITE)
+            row += 1
+            parts = []
+            s = c.head_sensors
+            if s is not None:
+                ir = lambda v: '-' if math.isnan(v) else '{:.0f}'.format(v)
+                parts.append('IR L {} R {} cm'.format(ir(s.left.cm), ir(s.right.cm)))
+                parts.append('line ' + ('{:+.2f}'.format(s.camera.steer) if s.camera.seen else 'not seen'))
+            if c.robot_sensing is not None and c.robot_sensing.front_avg is not None:
+                parts.append('front half {:+.0f}  rear half {:+.0f}'.format(c.robot_sensing.front_avg,
+                                                                              c.robot_sensing.rear_avg))
+            if recovery:
+                parts.append('STUCK -> ' + recovery)
+            decorator.setText(row, '   ' + '   '.join(parts), self.ALERT if recovery else self.GREY)
+            row += 1
+        decorator.setText(row, 'detections:', self.WHITE)
+        row += 1
+        for t, name, text in self.log:
+            colour = self.GOOD if 'works' in text else (self.ALERT if 'stuck' in text or 'trying' in text else self.GREY)
+            decorator.setText(row, '  {:6.1f} s  {}  {}'.format(t, name, text), colour)
+            row += 1
+        for blank in range(row, row + 2):
+            decorator.setText(blank, '')
 
 
 # Hills

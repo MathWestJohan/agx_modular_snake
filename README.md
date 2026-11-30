@@ -18,7 +18,10 @@ Fast run without the viewer, for tuning the gaits (from the project root; prints
 
 Scenes: `hills`, `maze`, `course`, `flat`. Add `--wheels` to give YYPYY passive wheels (serpentine needs them).
 Other options: `--design v3` (the earlier robot), `--head-mass` / `--tail-mass` (kg), `--friction` (track), `--cradles`,
-`--sensing robot` (choose the gait from the robot's IMUs, see below), `--servo ideal` (the old servo model).
+`--sensing robot` (choose the gait from the robot's IMUs, see below), `--servo ideal` (the old servo model),
+`--steering ir` / `--steering line` (steer with the robot's simulated IR sensors or camera instead of the ideal
+path follower), `--recovery` (the offset protocol: getting unstuck on hilltops and in valleys). See "The robot's
+head sensors and the offset protocol" below.
 
 In the viewer, keys 1–5 switch scene: 1 hills, 2 maze, 3 hills and maze, 4 hills and maze with a normal
 PYPYP next to one that slithers, 5 hills and maze on the flat-start track layout.
@@ -184,6 +187,39 @@ the default). On the real course PPYPP and PYPYP finished in all 4 weight settin
 PYPYP 470–541 s). The older rule, the slope minus its 20 s average (`--bend-rule average`), missed most
 valleys: PPYPP still finished in all 4 weight settings, but PYPYP in only 2. The robot's slope estimate is good
 (about 3° rms) with either rule.
+
+### The robot's head sensors and the offset protocol
+
+The simulated robot can steer and get unstuck with the sensors the real robot has (2026-11-27):
+
+- **IMUs**: AGX Sensor's accelerometer model (`agxSensor.Accelerometer`) on the head and tail, set up like
+  the MC6470 (±2 g, no bias). Note: AGX's default accelerometer model has a 260 m/s² bias on every axis, so
+  the parameters are set explicitly. The tilt it gives matches the earlier velocity-difference model to
+  0.1° rms (`robot_sensing.IMU_MODEL`).
+- **IR sensors** (`--steering ir`): the two Sharp GP2Y0A21 on the head, each a ray cast against the course
+  with the sensor's voltage curve (including its wrong readings closer than 10 cm), and the sensor board's
+  smoothing and auto-steer copied line by line (`snakeapp/head_sensors.py`). AGX Sensor has no IR sensor
+  (only a lidar, which the robot does not have). IR auto-steer is switched on at the maze entrance: on from
+  the start, the IR sees the first ramp as a wall and the simulated robot turned away from the hill.
+- **Camera** (`--steering line`): the tape line follows the maze's centre line. In the windowless runs the
+  camera works out where the tape falls in its two picture bands from its pose; with
+  `record_clip.py --camera agx` AGX Sensor's camera renders the picture and the camera's own code
+  (colour mix, speck filter, bands) finds the tape. The two agreed to 0.08 rms on a maze run.
+- **Offset protocol = the stuck search** (`--recovery`, `snakeapp/recovery.py`; the same in the firmware,
+  `Recovery` in `firmware/snake_sensors/sim_terrain.h`, checked step by step by `compare_with_sim.py`):
+  stuck in the crest or valley gait (the front-half and rear-half slopes and the IR distance unchanged over
+  3 wave cycles, about 7 s) → it tries one change after the other, 4 wave cycles each, the gait choice waiting:
+  - valley: head lift (first pitch joint +20°, half its wave), lag 70°, push from the rear (front 0.8,
+    rear 1.3 of the wave), head lift + lag 70°, bigger middle (1.3), back off, push from the rear + lag 70°;
+  - hilltop: lag 90°, push from the rear, smaller middle (0.7), reach down in front (1.3), back off,
+    push from the rear + lag 90°.
+
+  A change after which the shape moved is kept while it works and tried first the next time on that
+  terrain. After the whole list, every change again 1.5× bigger (3 rounds), no pitch joint past 50° of
+  amplitude + bend. On the measured course at 22° it got PYPYP over both hills in 9 of 11 runs, against
+  0 of 4 without it and 1 of 5 with the earlier fixed sequence (logs in `runs/2026-11-27`).
+
+Maze alone (PYPYP): ideal path follower 271 s, IR auto-steer 277 s, camera line 298 s.
 
 ### Slither
 

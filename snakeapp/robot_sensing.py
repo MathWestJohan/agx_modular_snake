@@ -30,6 +30,35 @@ GRAVITY = 9.81
 # Accelerometer noise, g rms per sample. The body's own shaking (the servos) is simulated; the
 # sensor's electrical noise is not known here, so it is off by default.
 ACCEL_NOISE = 0.0
+# The accelerometer itself:
+#   'agx'  AGX Sensor's accelerometer model (agxSensor.Accelerometer) on the IMU's rigid body, set up
+#          as the MC6470: range +-2 g (snake_sensors.ino IMU_RANGE_G), no bias or cross-axis
+#          sensitivity (the robot's flat-and-still calibration removes them), ACCEL_NOISE as
+#          Gaussian noise. Note: AGX's default accelerometer model has a 260 m/s^2 bias on every axis,
+#          so the parameters are set explicitly.
+#   'own'  the body's acceleration from its velocity change over the time step, minus gravity (used
+#          for every result before 2026-11-27).
+IMU_MODEL = 'agx'
+IMU_RANGE_G = 2.0
+
+
+def _agx_accelerometer(body):
+    """An AGX Sensor accelerometer on `body`, configured as the robot's MC6470 (see IMU_MODEL)."""
+    import agx
+    import agxSensor
+    import snakeapp
+    environment = agxSensor.Environment.getOrCreate(snakeapp.sim())
+    limit = IMU_RANGE_G * GRAVITY
+    modifiers = agxSensor.ITriaxialSignalSystemNodeRefVector()
+    if ACCEL_NOISE:
+        modifiers.append(agxSensor.TriaxialGaussianNoise(agx.Vec3(ACCEL_NOISE * GRAVITY)))
+    model = agxSensor.AccelerometerModel(agxSensor.TriaxialRange(agx.RangeReal(-limit, limit)),
+                                         agxSensor.TriaxialCrossSensitivity(0.0), agx.Vec3(0.0, 0.0, 0.0),
+                                         modifiers)
+    accelerometer = agxSensor.Accelerometer(body.getFrame(), model)
+    environment.add(accelerometer)
+    accelerometer.getOutputHandler().add(1, agxSensor.TriaxialOutputXYZ())
+    return accelerometer
 
 # How the hilltop / valley "bend" is found (firmware: SIM_BEND_FROM_HALVES):
 #  'halves'  (the firmware's rule, SIM_BEND_FROM_HALVES = true): the slope of the front half of the
@@ -187,9 +216,16 @@ class SimImu:
         self.left = _cross(self.up, self.fwd)
         self.pitch = self.roll = None   # degrees, smoothed
         self._v = None
+        self.accelerometer = _agx_accelerometer(body) if IMU_MODEL == 'agx' else None
 
-    def sample(self, dt):
-        """One reading after a time step of dt seconds."""
+    def specific_force(self, dt):
+        """What the accelerometer reads, in g, in the body's frame: its acceleration minus gravity."""
+        if self.accelerometer is not None:   # AGX Sensor's accelerometer model
+            values = self.accelerometer.getOutputHandler().get(1).view()
+            if len(values):
+                v = values[0]
+                return [v.x / GRAVITY, v.y / GRAVITY, v.z / GRAVITY]
+            # no reading yet (the first step): the body is still, so gravity alone
         v = self.body.getVelocity()
         v = [v.x(), v.y(), v.z()]
         if self._v is None or dt <= 0:
@@ -197,11 +233,15 @@ class SimImu:
         else:
             a = [(v[i] - self._v[i]) / dt for i in range(3)]
         self._v = v
-        # what an accelerometer measures: its acceleration minus gravity, in its own frame (in g)
         f = self.body.getFrame().transformVectorToLocal(_vec(a[0], a[1], a[2] + GRAVITY))
         f = [f.x() / GRAVITY, f.y() / GRAVITY, f.z() / GRAVITY]
         if ACCEL_NOISE:
             f = [x + self.rng.gauss(0.0, ACCEL_NOISE) for x in f]
+        return f
+
+    def sample(self, dt):
+        """One reading after a time step of dt seconds."""
+        f = self.specific_force(dt)
         ax, ay, az = (sum(f[i] * axis[i] for i in range(3)) for axis in (self.fwd, self.left, self.up))
         p = math.degrees(math.atan2(ax, math.sqrt(ay * ay + az * az)))   # + = nose up
         r = math.degrees(math.atan2(ay, az))
@@ -237,6 +277,9 @@ class RobotSensing:
         self._halves_sum, self._halves_count = 0.0, 0
         self.halves_cycle = CycleAverage()   # 'halves' rule: the last wave cycle of 0.25 s averages
         self.bend_from_halves = False
+        self._front_sum = self._rear_sum = 0.0   # slopes of the front and rear half, deg
+        self._halves_n = 0
+        self.front_avg = self.rear_avg = None    # their last 0.25 s averages (recovery.py)
 
     def sample(self, dt):
         """Every time step: read both IMUs and add one slope sample (sampleSlope)."""
@@ -250,11 +293,18 @@ class RobotSensing:
         if answers:
             self._sum += sum(answers) / len(answers)
             self._count += 1
-        if BEND_RULE == 'halves':
-            (head, _), (tail, _) = self.imus
-            bend = halves_bend_deg(self.types, joint_deg, head.up_vector(), tail.up_vector())
-            if bend is not None:
-                self._halves_sum += bend
+        # the two halves of the body (halvesBendDeg, split up): their difference is the 'halves' bend,
+        # and the offset protocol (recovery.py) watches each of them for progress
+        (head, _), (tail, _) = self.imus
+        n, mid = len(self.types), len(self.types) // 2
+        front = body_slope_deg(self.types, joint_deg, head.up_vector(), 0, 1, 0, mid)
+        rear = body_slope_deg(self.types, joint_deg, tail.up_vector(), n, 1, mid, n - 1)
+        if front is not None and rear is not None:
+            self._front_sum += front
+            self._rear_sum += rear
+            self._halves_n += 1
+            if BEND_RULE == 'halves':
+                self._halves_sum += front - rear
                 self._halves_count += 1
 
     def update(self, dt):
@@ -270,6 +320,11 @@ class RobotSensing:
         else:
             self.halves_cycle.reset()
         self._halves_sum, self._halves_count = 0.0, 0
+        n = self._halves_n
+        self.front_avg = self._front_sum / n if n else None
+        self.rear_avg = self._rear_sum / n if n else None
+        self._front_sum = self._rear_sum = 0.0
+        self._halves_n = 0
         self.bend_from_halves = self.terrain.valid and self.halves_cycle.valid()
         if self.bend_from_halves:
             self.terrain.bend = self.halves_cycle.mean()

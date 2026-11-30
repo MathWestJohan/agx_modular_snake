@@ -7,6 +7,8 @@
 //   host_test terrain  filtered slope and bend over a slope sequence }   runs these in the simulation)
 //   host_test halves   front/rear-halves bend, and its average over a wave cycle }
 //   host_test recovery the offset protocol (stuck search) over a scripted 160 s     }
+//   host_test irsteer  IR auto-steer over the level readings of a wave cycle, 60 s  }
+//   host_test foldback the IR steering's fold-back check, 30 s                     }
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -299,6 +301,95 @@ void recovery() {
     }
 }
 
+// keep in step with python_irsteer() in compare_with_sim.py: 60 s of IR readings at 25 Hz. The head
+// nods +-18 deg with the wave (0.45 Hz, then 0.8 Hz from 30 s, the motor board's phase running on), on flat
+// ground and onto a 10 deg ramp over 20-25 s; no head IMU from 48 to 52 s. Level head: the walls give a
+// difference of +8 cm (from 40 s: -12 cm); head down: the floor (both sides the same, 0); head up: over
+// the walls (one side open, +-70 cm).
+double irScriptTilt(int k) {
+    const double t = k * 0.04;
+    return t < 20 ? 0.0 : (t < 25 ? 2.0 * (t - 20) : 10.0);
+}
+double irScriptPitch(int k) {
+    const double t = k * 0.04, cycles = t < 30 ? 0.45 * t : 0.45 * 30 + 0.8 * (t - 30);
+    return irScriptTilt(k) + 18.0 * sin(2 * kPi * cycles);
+}
+double irScriptDiff(int k) {
+    const double dev = irScriptPitch(k) - irScriptTilt(k);
+    if (dev < -8.0) return 0.0;
+    if (dev > 12.0) return (k / 7) % 2 ? 70.0 : -70.0;
+    return k * 0.04 < 40 ? 8.0 : -12.0;
+}
+void irsteer() {
+    simterrain::IrCycleSteer s;
+    for (int k = 0; k < 1500; ++k) {
+        const double t = k * 0.04;
+        const float pitch = (t >= 48 && t < 52) ? NAN : (float)(round(irScriptPitch(k) * 100.0) / 100.0);
+        s.add((float)t, t < 30 ? 0.45f : 0.8f, (float)irScriptDiff(k), pitch);
+        printf("%d %.4f %d %d\n", k, s.diffCm(), (int)s.valid(), (int)s.level());
+    }
+}
+
+// keep in step with python_foldback() in compare_with_sim.py: 30 s of one IR sensor at 25 Hz. The wall
+// comes from 20 cm to 0.5 cm in 10 s, stays 4 s, goes back to 20 cm by 24 s; every wave cycle (2.2 s) the
+// beam looks over the wall for 0.4 s (150 cm). The reading: the Sharp's curve with its fold-back below
+// 6.5 cm (nothing above 300 cm).
+double foldDistance(int k) {
+    const double t = k * 0.04;
+    if (fmod(t, 2.2) < 0.4) return 150.0;
+    if (t < 10) return 20.0 - 1.95 * t;
+    if (t < 14) return 0.5;
+    if (t < 24) return 0.5 + 1.95 * (t - 14);
+    return 20.0;
+}
+float foldReading(int k) {
+    const double x = foldDistance(k);
+    const double r = x >= 6.5 ? x : 6.5 * pow(6.5 / x, 1.2045);
+    return r > 300.0 ? NAN : (float)(round(r * 100.0) / 100.0);
+}
+void foldback() {
+    simterrain::IrFoldBack f;
+    for (int k = 0; k < 750; ++k) {
+        const float cm = f.cm(foldReading(k), 0.04f);
+        printf("%d %.2f %d\n", k, isnan(cm) ? -1.0f : cm, (int)f.latched());
+    }
+}
+
+void irsteerChecks() {
+    {
+        simterrain::IrFoldBack f;
+        bool touchOk = true, awayOk = true;
+        for (int k = 0; k < 750; ++k) {
+            const float cm = f.cm(foldReading(k), 0.04f);
+            const double x = foldDistance(k);
+            // touching (< 1.5 cm): "very close". Between 1.5 and 2.5 cm the folded reading is 20-40 cm, the
+            // same as a real wall 20-40 cm away: right after a look over the wall it is believed for ~0.3 s.
+            if (x < 1.5 && cm != simterrain::irfold::CLOSE_CM) touchOk = false;
+            if (k * 0.04 > 27 && x < 100 && fabsf(cm - (float)x) > 0.01f) awayOk = false;
+        }
+        check(touchOk, "IR fold-back: a wall touching the sensor (< 1.5 cm) reads far -> taken as very close (10 cm)");
+        check(awayOk, "IR fold-back: back away from the wall -> the real reading again");
+    }
+    simterrain::IrCycleSteer s;
+    check(!s.valid() && s.diffCm() == 0.0f, "IR steering: nothing read yet -> straight on");
+    float worst = 0.0f;
+    for (int k = 0; k < 1000; ++k) {   // flat, then ramp: the floor and over-the-wall readings must not count
+        s.add(k * 0.04f, k * 0.04f < 30 ? 0.45f : 0.8f, (float)irScriptDiff(k), (float)irScriptPitch(k));
+        // skipped: the first cycle, and one cycle (32 readings) after the wave rate changes at 30 s (the
+        // window then holds half a cycle of the old wave: off by up to 26 cm for 0.3 s; only when the
+        // operator moves the wave-rate slider)
+        if (k > 60 && !(k >= 750 && k < 782)) worst = fmaxf(worst, fabsf(s.diffCm() - 8.0f));
+    }
+    near(worst, 0.0, 1.5, "IR steering: head nodding over floor and walls, flat and onto a ramp -> steers by the walls (+8 cm)");
+    simterrain::IrCycleSteer every;
+    float lo = 1e9f, hi = -1e9f;
+    for (int k = 0; k < 1000; ++k) {   // the same readings, but steering by every one of them (no head IMU)
+        every.add(k * 0.04f, 0.45f, (float)irScriptDiff(k), NAN);
+        if (k > 60) { lo = fminf(lo, every.diffCm()); hi = fmaxf(hi, every.diffCm()); }
+    }
+    check(hi - lo > 5.0f, "IR steering: without the head IMU it averages every reading over a wave cycle");
+}
+
 void recoveryChecks() {
     using R = simterrain::Recovery;
     const auto stuckValley = [](R& r, int& k, int until) {   // nothing changes in the valley
@@ -308,7 +399,7 @@ void recoveryChecks() {
     int k = 0;
     for (; k < 80 && r.state == R::NONE; ++k) r.update(k * 0.25f, SIT_VALLEY, 0.45f, 10.0f, -3.0f, 30.0f);
     check(r.state == R::TRYING && r.candidate() == 0, "offset protocol: stuck in the valley -> tries the head lift");
-    near(k, 63, 0.5, "offset protocol: after 7 wave cycles of samples (6 compared)");
+    near(k, 36, 0.5, "offset protocol: after 4 wave cycles of samples (3 compared), 9 s at 0.45 Hz");
     check(r.headLiftDeg() == 20.0f && r.ampScale(0, 45) == 0.5f && r.ampScale(2, 45) == 1.0f && r.dir() == 1 &&
               r.frozen() && r.lagDeg(90) == 90,
           "offset protocol: head lift = first pitch joint +20 deg, half its wave, still forward, gait choice waits");
@@ -407,10 +498,19 @@ int main(int argc, char** argv) {
         recovery();
         return 0;
     }
+    if (strcmp(mode, "irsteer") == 0) {
+        irsteer();
+        return 0;
+    }
+    if (strcmp(mode, "foldback") == 0) {
+        foldback();
+        return 0;
+    }
     slopeChecks();
     terrainChecks();
     halvesChecks();
     recoveryChecks();
+    irsteerChecks();
     tableChecks();
     waveChecks();
     printf("%s\n", failures == 0 ? "all checks passed" : "SOME CHECKS FAILED");

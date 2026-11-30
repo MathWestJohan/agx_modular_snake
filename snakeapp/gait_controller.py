@@ -131,6 +131,9 @@ MIN_DWELL = 3.0                    # s a gait is kept before the automatic switc
 # big hilltop / valley wave rolled the snake over: at the end of the hill track it was still in the
 # valley gait when the first maze corner pulled the steering to 30 deg.
 STEER_LIMITS = {'crest': D(10), 'valley': D(10)}
+# How fast the offset protocol's head lift comes on and goes off, rad/s: as fast as the motor board
+# changes a pitch offset (snake_motor.ino OFFSET_RATE_DPS), so the servo does not jump.
+HEAD_LIFT_RATE = D(10)
 
 
 def wave_hz(config):
@@ -176,6 +179,8 @@ class GaitController(SnakeControl):
         self.sim_wanted = situation
         self.wanted = situation   # the gait the rule wants now (before MIN_DWELL)
         self.line_seen = False    # sensing='robot': the camera sees the tape line (only in the maze)
+        self.ir_auto_steer = False   # sensing='robot': "Auto-steer (IR)" on: flat ground -> the maze gait
+        self.head_sensors = None  # head_sensors.HeadSensors, when the scene gives the snake its IR and camera
         self.sensing = sensing
         self.robot_sensing = None
         if sensing == 'robot':
@@ -183,6 +188,16 @@ class GaitController(SnakeControl):
             self.robot_sensing = RobotSensing(snake, self)
         elif sensing != 'sim':
             raise ValueError("sensing must be 'sim' or 'robot'")
+        self.recovery = None      # recovery.Recovery: the offset protocol (enable_recovery())
+        self.override = None      # gait values that replace the table's for now (the offset protocol)
+        # Per-joint adjustments from the offset protocol (recovery.py): each joint's share of the wave
+        # and an extra bend (rad, for the first pitch joint + lifts the head). The bend changes at
+        # HEAD_LIFT_RATE, as the motor board changes an offset. Normally 1 and 0.
+        n = len(snake.modules)
+        self.joint_scale = [1.0] * n
+        self.joint_offset = [0.0] * n
+        self._joint_offset_now = [0.0] * n
+        self.head_joint = snake.config.index('P') if 'P' in snake.config else None
         self._next_check = 0.0
         self._switched_at = -MIN_DWELL
         self._time = None         # time of the last control step
@@ -190,14 +205,52 @@ class GaitController(SnakeControl):
 
         self.set_situation(situation)
 
+    def enable_recovery(self):
+        """Switch on the offset protocol (snakeapp/recovery.py). Needs sensing='robot'."""
+        if self.robot_sensing is None:
+            raise ValueError("the offset protocol needs sensing='robot'")
+        from snakeapp.recovery import Recovery
+        self.recovery = Recovery(self)
+
     # -- choosing the gait ------------------------------------------------------
     def set_situation(self, situation):
         """Switch to the gait for 'flat', 'uphill', 'downhill', 'crest', 'valley' or 'maze'."""
         if situation == self.situation:
             return
         self.situation = situation
+        self._apply_gait()
+        print('{} gait: {}'.format(self.snake.config, situation))
+
+    def set_override(self, values):
+        """Replace some of the current gait's values (dict like a GAITS entry, rad) until set_override(None)
+        or the next gait change. The offset protocol's stronger gait."""
+        self.override = dict(values) if values else None
+        if self.situation is not None:
+            self._apply_gait()
+
+    def set_joint_mods(self, scales=None, offsets=None):
+        """Per-joint share of the wave and extra bend (rad); None = normal (1 and 0)."""
+        n = len(self.snake.modules)
+        self.joint_scale = list(scales) if scales else [1.0] * n
+        self.joint_offset = list(offsets) if offsets else [0.0] * n
+
+    def set_head_lift(self, lift, amp_scale=1.0):
+        """Bend the first pitch joint `lift` rad more (+ lifts the head) and let it swing `amp_scale` of
+        the wave: the offset protocol's head lift. (0, 1) = normal."""
+        n = len(self.snake.modules)
+        scales, offsets = [1.0] * n, [0.0] * n
+        if self.head_joint is not None:
+            scales[self.head_joint], offsets[self.head_joint] = amp_scale, lift
+        self.set_joint_mods(scales, offsets)
+
+    def _apply_gait(self):
+        """Set the joint groups to the current situation's gait (plus any override), keeping the wave's
+        phase."""
+        situation = self.situation
         g = dict(offset_p=0.0, offset_y=0.0)
         g.update(self.gaits[situation])
+        if self.override:
+            g.update(self.override)
         if self.slither_now():   # the yaw joints wave a little as well
             g.update(am_y=self.slither_now(), phi_y=SLITHER_PHI_Y, phi_py=SLITHER_PHI_PY)
         d = self.direction
@@ -212,7 +265,6 @@ class GaitController(SnakeControl):
             hold = self.am[i] == 0.0
             self.fixed_angle[i] = hold
             module.hinge.getMotor1D().setLockedAtZeroSpeed(hold)
-        print('{} gait: {}'.format(self.snake.config, situation))
 
     def reverse(self):
         """Run the gait backwards."""
@@ -239,10 +291,11 @@ class GaitController(SnakeControl):
         return self.slither_now() != 0.0
 
     # -- steering (maze) ---------------------------------------------------------
-    def steer(self, angle):
-        """Bend every yaw joint by `angle` rad on top of the gait (limited to +-30 deg or STEER_LIMITS,
-        and while slithering to that minus the slither amplitude, so the yaw joints never bend more)."""
-        limit = STEER_LIMITS.get(self.situation, D(30)) - self.slither_now()
+    def steer(self, angle, limit=D(30)):
+        """Bend every yaw joint by `angle` rad on top of the gait (limited to +-`limit`, or STEER_LIMITS in
+        the gaits listed there, and while slithering to that minus the slither amplitude, so the yaw
+        joints never bend more). The robot's own steering (IR, line) passes the firmware's 60 deg."""
+        limit = STEER_LIMITS.get(self.situation, limit) - self.slither_now()
         self.steering = max(-limit, min(limit, angle))
         base = self.gaits[self.situation].get('offset_y', 0.0)
         for i in range(len(self.snake.modules)):
@@ -332,9 +385,14 @@ class GaitController(SnakeControl):
         self._run += CYCLE * self.hz * dt
         self.steps = int(self._run)
         self.sample_time = (self.sample_time + CYCLE * self.hz * dt) % CYCLE
+        step = HEAD_LIFT_RATE * dt
         for i, module in enumerate(self.snake.modules):
-            self.desire_angle[i] = self.am[i] * math.sin(2 * math.pi * self.sample_time / CYCLE + self.phi[i]) \
-                + self.offset[i]
+            now = self._joint_offset_now[i]
+            now += max(-step, min(step, self.joint_offset[i] - now))
+            self._joint_offset_now[i] = now
+            # the offset protocol's per-joint adjustments (normally 1 and 0)
+            am, offset = self.am[i] * self.joint_scale[i], self.offset[i] + now
+            self.desire_angle[i] = am * math.sin(2 * math.pi * self.sample_time / CYCLE + self.phi[i]) + offset
             self.set_hinge_angle(module.hinge, self.desire_angle[i], dt=dt)
 
     def pre(self, time):
@@ -356,10 +414,21 @@ class GaitController(SnakeControl):
                 else:
                     self.slope, self.bend = found
                     wanted = self.choose_situation()
-                if self.line_seen and 'maze' in self.gaits:   # in the maze, whatever the slope
+                if wanted == 'flat' and self.ir_auto_steer and 'maze' in self.gaits:   # SIM_MAZE_WITH_IR
+                    wanted = 'maze'
+                # the line: in the maze, from flat or downhill (never while climbing, on a hilltop or in a
+                # valley: from there the camera can see the maze's tape over the next hilltop)
+                if self.line_seen and 'maze' in self.gaits and wanted in ('flat', 'downhill', 'maze'):
                     wanted = 'maze'
             self.wanted = wanted
-            if wanted != self.situation and time - self._switched_at >= MIN_DWELL:
+            frozen = self.recovery is not None and self.recovery.frozen
+            if not frozen and wanted != self.situation and time - self._switched_at >= MIN_DWELL:
+                if self.recovery is not None:
+                    self.recovery.stop(time, 'gait change')
                 self.set_situation(wanted)
                 self._switched_at = time
+            if self.recovery is not None:
+                rs = self.robot_sensing
+                ir = self.head_sensors.ir_min_cm() if self.head_sensors is not None else None
+                self.recovery.update(time, rs.front_avg, rs.rear_avg, ir)
         self.servo_control(dt)

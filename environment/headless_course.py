@@ -38,7 +38,7 @@ import snakeapp
 simulation = snakeapp.start_headless()
 
 import course_scene
-from snakeapp import gait_controller, robot_sensing, snake_control, snake_module
+from snakeapp import gait_controller, head_sensors, robot_sensing, snake_control, snake_module
 from snakeapp.run_logger import RunLogger, rolled_over
 
 STALL_DISTANCE = 0.02   # m of forward progress that ends a stall
@@ -152,6 +152,17 @@ def main():
     parser.add_argument('--bend-rule', choices=['average', 'halves'],
                         help="with --sensing robot: the firmware's crest/valley rule ('halves', default) "
                              "or the older one ('average'), see snakeapp/robot_sensing.py")
+    parser.add_argument('--steering', choices=['path', 'ir', 'line'],
+                        help="how the snakes steer: an ideal path follower ('path', default), the robot's IR "
+                             "auto-steer ('ir') or its camera line following ('line'); see course_scene.STEERING")
+    parser.add_argument('--recovery', action='store_true',
+                        help='the offset protocol: stuck in a crest or valley gait -> head lift, stronger gait, '
+                             'back off (snakeapp/recovery.py; needs --sensing robot)')
+    parser.add_argument('--ir-yaw', type=float,
+                        help='angle of each IR beam outward from straight ahead, deg (head_sensors.IR_YAW_DEG)')
+    parser.add_argument('--camera-view-ahead', type=float,
+                        help='where the camera picture centre meets the floor, m ahead of the camera '
+                             '(head_sensors.CAMERA_VIEW_AHEAD)')
     args = parser.parse_args()
 
     if args.head_mass is not None:
@@ -162,6 +173,16 @@ def main():
         course_scene.FRICTION_TRACK = args.friction
     if args.sensing:
         course_scene.SENSING = args.sensing
+    if args.steering:
+        course_scene.STEERING = args.steering
+    if args.recovery:
+        course_scene.RECOVERY = True
+    if (args.steering in ('ir', 'line') or args.recovery) and course_scene.SENSING != 'robot':
+        print('note: --steering ir/line and --recovery are meant for --sensing robot')
+    if args.ir_yaw is not None:
+        head_sensors.IR_YAW_DEG = args.ir_yaw
+    if args.camera_view_ahead is not None:
+        head_sensors.CAMERA_VIEW_AHEAD = args.camera_view_ahead
     if args.servo:
         snake_control.SERVO_MODEL = args.servo
     if args.bend_rule:
@@ -241,6 +262,10 @@ def main():
         ', YYPYY with wheels' if args.wheels else ''))
     for p in progress:
         print(p.summary())
+        recovery = p.runner.controller.recovery
+        if recovery is not None:
+            steps = ['{:.0f} s {} {}'.format(t, situation, what) for t, situation, what in recovery.events]
+            print('    offset protocol: ' + ('; '.join(steps) if steps else 'never needed'))
 
     for logger in loggers:
         logger.close()
@@ -267,6 +292,16 @@ def main():
                                  and course_scene.TRACK_LAYOUT == 'measured' else None),
                    maze_width=course_scene.MAZE_WIDTH if args.scene in ('maze', 'course') else None,
                    camera_view_ahead=course_scene.CAMERA_VIEW_AHEAD if course_scene.SENSING == 'robot' else None,
+                   steering=course_scene.STEERING, recovery=course_scene.RECOVERY,
+                   head_sensors=(dict(ir_yaw_deg=head_sensors.IR_YAW_DEG, ir_pitch_deg=head_sensors.IR_PITCH_DEG,
+                                      ir_forward=head_sensors.IR_FORWARD, ir_side=head_sensors.IR_SIDE,
+                                      ir_up=head_sensors.IR_UP, auto_kp=head_sensors.AUTO_KP,
+                                      camera_view_ahead=head_sensors.CAMERA_VIEW_AHEAD,
+                                      camera_fov_deg=[head_sensors.CAMERA_HFOV_DEG, head_sensors.CAMERA_VFOV_DEG],
+                                      line_kp=head_sensors.LINE_KP)
+                                 if course_scene.STEERING != 'path' or course_scene.RECOVERY else None),
+                   recovery_events={p.runner.name: p.runner.controller.recovery.events for p in progress
+                                    if p.runner.controller.recovery is not None},
                    track=course_scene.track_points() if args.scene in ('hills', 'course') else None,
                    maze_start=(course_scene.track_points()[-1][0] + course_scene.MAZE_GAP if args.scene == 'course'
                                else 0.0 if args.scene == 'maze' else None),

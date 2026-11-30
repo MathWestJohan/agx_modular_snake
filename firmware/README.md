@@ -21,6 +21,7 @@ The robot is pitch-yaw-pitch-yaw-pitch, which is the simulation's `PYPYP` snake.
 | Hilltops | nothing | "crest" gait: 40° wave plus every pitch joint bent 5° down (tuned for the 0.75 kg robot) | pitch offset in the order to the motor board |
 | Choosing the gait | by hand | from the slope of the body | from both IMUs and the joint angles |
 | Steering on a hilltop or in a valley | up to 30° | at most 10° in the crest and valley gaits (full lock on top of their big wave rolled it over) | the same, `SIM_BIG_WAVE_STEER_DEG` |
+| Getting stuck | nothing (the operator changes the gait by hand) | the offset protocol: no progress in the crest or valley gait -> tries gait changes per module one after the other, keeps what works, bigger changes if nothing does (`snakeapp/recovery.py`) | the same (`SIM_RECOVERY`, `Recovery` in `sim_terrain.h`); the head lift and the wave share of each pitch joint are four more numbers in the order |
 | Limits | amplitude 0–45°, steering ±30° | – | amplitude 0–60°, steering ±60° (`MAX_AMP_DEG`, `MAX_STEER_DEG` on both boards, and the dashboard sliders), as in the project report. Line following still steers at most 30° (`LINE_MAX_STEER_DEG`), as tested |
 
 Phase lag (120°) already matched, except in the valley gait, which uses 90°. On the measured course
@@ -46,13 +47,13 @@ firmware/
 
 Open each sketch folder in the Arduino IDE as usual (board "ESP32 Dev Module", library "WebSockets" for the sensor sketch). Both compile with ESP32 core 3.3.12.
 
-The order to the motor board has one more number at the end, the pitch offset:
+The order to the motor board has five more numbers at the end: the pitch offset, and the offset protocol's head lift (degrees, + = head up) and the share of the wave the first, the middle and the last pitch joint swing (1 = as the gait, up to 2):
 
 ```
-$S,mode,amp,freq,lag,dir,steer,pitchOffset*CS
+$S,mode,amp,freq,lag,dir,steer,pitchOffset,headLift,headAmpScale,midAmpScale,tailAmpScale*CS
 ```
 
-Old and new sketches still understand each other: the old motor sketch ignores the extra number, and the new one treats a missing number as 0. Use the two from this folder together to get the simulation's gaits.
+Old and new sketches still understand each other: the old motor sketch ignores the extra numbers, and the new one treats missing numbers as 0, 0, 1, 1 and 1 (a motor sketch from before 2026-11-28 applies the head lift but not the middle and rear shares). Use the two from this folder together to get the simulation's gaits and the whole offset protocol.
 
 ## Checks on the robot, in this order
 
@@ -100,6 +101,14 @@ Four times a second, as in the simulation:
    - **Line following** (`SIM_MAZE_WITH_LINE`), with the camera having seen the tape line in the last 5 s (`SIM_MAZE_LINE_MS`), whatever the slope: entering the maze, the tail is often still on the last ramp. The tape line only runs through the maze, so seeing it means the snake is in the maze. Line following can stay on for the whole course run: on the hills it sees no line and goes straight.
 
    Auto-steer and line following are never on together: ticking one unticks the other. "Stop at obstacle" (IR, 15 cm) works with either.
+5. **Getting unstuck (the offset protocol, `SIM_RECOVERY`).** The gait choice only reacts to the terrain: if the crest or valley gait does not get the snake out, nothing changes. In the demo the head dug into the slope and kept digging. So, also four times a second:
+   - **Stuck?** In the crest or valley gait, the slope of the front half and of the rear half of the body (from the IMUs, as for the bend) and the nearer IR distance are averaged over whole wave cycles and compared 3 cycles apart (about 7 s at 0.45 Hz). If none has changed (2°, 2°, 3 cm), the snake is stuck. (Not on a straight ramp: there the shape does not change even when the snake moves, and the robot has no distance sensor.)
+   - **Then it searches**, one change after the other, 4 wave cycles each (back off: 2), while the gait choice waits. "Front", "middle" and "rear" are the first, middle and last pitch joint; 1.3 = 1.3 times the gait's wave on that joint.
+     - Valley: head lift (the first pitch joint bends the head up 20° and swings half the wave, so the head rides up the slope instead of digging in), lag 70° (what got the real robot out in run 2), push from the rear (front 0.8, rear 1.3), head lift + lag 70°, bigger middle (1.3), back off, push from the rear + lag 70°.
+     - Hilltop: lag 90°, push from the rear, smaller middle (0.7), reach down in front (1.3), back off, push from the rear + lag 90°.
+   - **Keep what works.** If the shape moved during a change, it is kept while it keeps working, and remembered for that terrain: the next time the snake is stuck there it is tried first. If nothing works, the list starts again with every change 1.5 times bigger (3 rounds at most). No pitch joint gets more than 50° of amplitude plus bend. A new gait (the terrain changed) ends the search.
+   - Only going forward. The serial monitor prints every step ("Offset protocol (valley): stuck, trying head lift"), the dashboard's Sim-gait line shows "STUCK, trying ..." or "STUCK, keeping ...", and the data log's `recovery` column has the same text.
+   - In the simulation this got PYPYP over both hills in 9 of 11 runs at 22°, against 0 of 4 without it and 1 of 5 with the earlier fixed sequence (head lift, head lift + lag 70°, back off).
 
 ## Not tested, and known gaps
 
@@ -108,7 +117,9 @@ Four times a second, as in the simulation:
 - **Tilt while crawling** comes from accelerometers alone. Knocks show up as tilt errors. The slope is averaged over several seconds, which should cover it.
 - **The simulation's robot is not weighed.** Its head and tail masses are guesses without the camera, batteries and boards. Heavier ends change how well it climbs.
 - **Serpentine and sidewind** are not from the simulation: it has no such gaits for this joint layout. They are unchanged.
-- **Line following** is not in the simulation, which steers at known positions instead. The steering itself (a bend on the yaw joints) is the same.
+- **IR auto-steer ignores the wave** (`SIM_IR_CYCLE_STEER`, since 2026-11-28). The IR sensors sit on the head, which nods about ±18° with the wave: head down the beams hit the floor, head up they look over the walls, and steering by every reading made the snake twitch from side to side. Now it only uses readings taken while the head is level (head IMU within 6° of its average over the last wave cycle), averages them over the last wave cycle, and steers 0.35° per cm of left/right difference (`AUTO_KP_CYCLE`). A sensor touching a wall reads far (the Sharp's fold-back, closer than 6.5 cm), so a sensor that read close a moment ago and suddenly reads far counts as very close (`IrFoldBack`). In the simulated maze: no more twitching, the head never came within 5 cm of a wall (7 s before), 252 s instead of 277 s. Set `SIM_IR_CYCLE_STEER = false` for the old steering.
+- **Line following and IR auto-steer** are in the simulation since 2026-11-27 (`--steering line`, `--steering ir`): simulated Sharp sensors and camera, and this sketch's steering code copied line by line (`snakeapp/head_sensors.py`). Where the sensors sit and point on the head is estimated, not measured.
+- **The offset protocol** is checked against the simulation's copy step by step (`compare_with_sim.py`: every change, its size and the order they come in), but has not run on the robot. The simulation cannot make the head dig into the foam the way it did in the demo, so how well it works there is untested. In the simulation both runs that failed with it tipped on the second hill's downslope during "push from the rear + lag 90°". Set `SIM_RECOVERY = false` to switch it off.
 
 ## Changing the gaits
 

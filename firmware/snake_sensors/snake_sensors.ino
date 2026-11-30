@@ -226,7 +226,7 @@ const uint32_t SIM_MAZE_LINE_MS   = 5000;     // line not seen for this long -> 
 const uint32_t TERRAIN_MS       = 250;        // gait choice 4 times a second, as in the simulation
 // Offset protocol = the stuck search (simulation: snakeapp/recovery.py; numbers and changes in
 // sim_terrain.h, rec::). Stuck in the crest or valley gait = the shape of the body against gravity
-// (front-half and rear-half slope) and the IR distance ahead have not changed for 6 wave cycles. Then it
+// (front-half and rear-half slope) and the IR distance ahead have not changed for 3 wave cycles. Then it
 // tries one gait change after the other, 4 wave cycles each, the gait choice waiting meanwhile:
 //   valley:  head lift, lag 70 (as in real run 2), push from the rear, head lift + lag 70, bigger middle,
 //            back off, push from the rear + lag 70
@@ -239,6 +239,15 @@ const uint32_t TERRAIN_MS       = 250;        // gait choice 4 times a second, a
 // head lift and the wave share of the first, middle and last pitch joint). Only with "Sim gait" on and
 // going forward.
 const bool     SIM_RECOVERY     = true;
+// IR auto-steer that ignores the wave (IrCycleSteer in sim_terrain.h): only readings taken while the head
+// is level (head IMU within 6 deg of its average over the last wave cycle), averaged over the last wave
+// cycle. The head nods with the wave, so the IR beams see the floor, the walls and over the walls in turn;
+// steering by every reading made the snake twitch from side to side. false = steer by every reading.
+const bool     SIM_IR_CYCLE_STEER = true;
+// Its gain, deg per cm of left/right difference. Lower than AUTO_KP: every reading it uses is a real wall
+// reading, and the cycle average reacts ~1 s later, so 1 deg/cm overshot (a 4 s weave in the simulation).
+// It also checks for the Sharp's fold-back (IrFoldBack): a wall touching a sensor reads far.
+const float    AUTO_KP_CYCLE    = 0.35;
 const float    SIM_BIG_WAVE_STEER_DEG = 10.0; // steering limit in the crest / valley gaits: full lock on
                                               // top of their big wave rolled the simulated snake over
 
@@ -314,6 +323,9 @@ simterrain::CycleAverage halvesCycle;         // SIM: the last wave cycle of tho
 float    frontSum = 0, rearSum = 0;           // SIM: front- and rear-half slope samples, same period
 int      halfN = 0;
 simterrain::Recovery recovery;                // SIM: the offset protocol
+simterrain::IrCycleSteer irCycle;             // SIM: IR steering over the level readings of a wave cycle
+simterrain::IrFoldBack irFoldLeft, irFoldRight;   // SIM: a wall touching a sensor reads far: the steering's check
+float irSteerLeftCm = NAN, irSteerRightCm = NAN;  // SIM: the readings the IR steering uses (fold-back checked)
 bool     bendFromHalves = false;              // SIM: the bend in use comes from the halves rule
 uint32_t lastTerrain = 0, simSwitchedMs = 0;
 
@@ -540,8 +552,19 @@ void stopWith(const char* why) {
 }
 
 void readAnalogSensors() {
-  irLeftCm  = smoothNan(irLeftCm,  voltsToCm(readMv(IR_LEFT_PIN)  / 1000.0f), IR_ALPHA);
-  irRightCm = smoothNan(irRightCm, voltsToCm(readMv(IR_RIGHT_PIN) / 1000.0f), IR_ALPHA);
+  const float rawLeftCm = voltsToCm(readMv(IR_LEFT_PIN) / 1000.0f), rawRightCm = voltsToCm(readMv(IR_RIGHT_PIN) / 1000.0f);
+  irLeftCm  = smoothNan(irLeftCm,  rawLeftCm,  IR_ALPHA);
+  irRightCm = smoothNan(irRightCm, rawRightCm, IR_ALPHA);
+  {                                                       // SIM: feed the wave-proof IR steering
+    // its own copy of the readings, with the fold-back check (a wall touching the sensor reads far)
+    const float dt = SENSOR_MS / 1000.0f;
+    irSteerLeftCm  = smoothNan(irSteerLeftCm,  irFoldLeft.cm(rawLeftCm, dt),   IR_ALPHA);
+    irSteerRightCm = smoothNan(irSteerRightCm, irFoldRight.cm(rawRightCm, dt), IR_ALPHA);
+    float l = isnan(irSteerLeftCm)  ? IR_MAX_CM : constrain(irSteerLeftCm,  IR_MIN_CM, IR_MAX_CM);
+    float r = isnan(irSteerRightCm) ? IR_MAX_CM : constrain(irSteerRightCm, IR_MIN_CM, IR_MAX_CM);
+    float headPitch = (frontImu.ok && frontImu.calibrated) ? frontImu.pitch : NAN;
+    irCycle.add(millis() / 1000.0f, frequencyHz, r - l, headPitch);
+  }
   for (int i = 0; i < NUM_FSR; i++) fsrMv[i] += FSR_ALPHA * (readMv(FSR_PINS[i]) - fsrMv[i]);
 
   if (obstacleStop && requestedMode != STOP && travelDir > 0) {
@@ -650,6 +673,8 @@ float steerTarget() {
     return lineSteerDeg;
   }
   if (!autoSteer) return manualSteerDeg;
+  if (SIM_IR_CYCLE_STEER)                                 // SIM: level readings over the last wave cycle
+    return constrain(AUTO_KP_CYCLE * irCycle.diffCm(), -MAX_STEER_DEG, MAX_STEER_DEG);
   float l = isnan(irLeftCm)  ? IR_MAX_CM : constrain(irLeftCm,  IR_MIN_CM, IR_MAX_CM);
   float r = isnan(irRightCm) ? IR_MAX_CM : constrain(irRightCm, IR_MIN_CM, IR_MAX_CM);
   return constrain(AUTO_KP * (r - l), -MAX_STEER_DEG, MAX_STEER_DEG);   // + = right side more open
